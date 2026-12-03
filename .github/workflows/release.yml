@@ -45,15 +45,46 @@ jobs:
             mobile/android/**/build.gradle*
             mobile/android/settings.gradle.kts
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK 27 & SDK Platform 35
+      - name: Configure Android SDK & Install NDK 27 / SDK 35
         shell: pwsh
         run: |
+          $sdkRoot = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, "C:\Android\android-sdk", "$env:LOCALAPPDATA\Android\Sdk") |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path $_) } |
+            Select-Object -First 1
+          if (-not $sdkRoot) {
+            $sdkRoot = "C:\Android\android-sdk"
+            New-Item -ItemType Directory -Force -Path $sdkRoot | Out-Null
+          }
+
+          $sdkManager = Get-ChildItem -Path $sdkRoot -Filter "sdkmanager.bat" -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $sdkManager) {
+            $toolsZip = Join-Path $env:RUNNER_TEMP "cmdline-tools.zip"
+            $cmdlineDir = Join-Path $sdkRoot "cmdline-tools"
+            New-Item -ItemType Directory -Force -Path $cmdlineDir | Out-Null
+            Invoke-WebRequest -Uri "https://dl.google.com/android/repository/commandlinetools-win-11076708_latest.zip" -OutFile $toolsZip
+            Expand-Archive -Path $toolsZip -DestinationPath $cmdlineDir -Force
+            Remove-Item $toolsZip -Force
+            if (Test-Path (Join-Path $cmdlineDir "cmdline-tools")) {
+              if (Test-Path (Join-Path $cmdlineDir "latest")) {
+                Remove-Item (Join-Path $cmdlineDir "latest") -Recurse -Force
+              }
+              Rename-Item -Path (Join-Path $cmdlineDir "cmdline-tools") -NewName "latest"
+            }
+            $sdkManager = Join-Path $cmdlineDir "latest\bin\sdkmanager.bat"
+          }
+
+          "ANDROID_HOME=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ANDROID_SDK_ROOT=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
           $ndkVersion = "27.2.12479018"
-          & "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat" "ndk;$ndkVersion" "platforms;android-35" "build-tools;35.0.0"
-          $ndkRoot = "$env:ANDROID_HOME\ndk\$ndkVersion"
+          $yesInput = (("y`n") * 20)
+          $yesInput | & $sdkManager "--sdk_root=$sdkRoot" --licenses | Out-Null
+          $yesInput | & $sdkManager "--sdk_root=$sdkRoot" "ndk;$ndkVersion" "platforms;android-35" "build-tools;35.0.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $ndkRoot = "$sdkRoot\ndk\$ndkVersion"
           if (-not (Test-Path $ndkRoot)) {
             throw "Android NDK not found at $ndkRoot"
           }
