@@ -1,6 +1,9 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+pub mod qr_encode;
+pub mod qrcodegen;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum ConversionAction {
@@ -312,10 +315,15 @@ impl ImageFormat {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum IpcMessage {
     OpenSettings,
-    OpenSettingsTab(i32),
     ReloadSettings,
     ToggleService(bool),
     CancelActiveConversion,
+    StartMobilePairing,
+    StopMobilePairing,
+    StartMobileDownloadServer,
+    StopMobileDownloadServer,
+    UnpairMobileDevice(String),
+    RenameMobileDevice(String, String),
     Quit,
 }
 
@@ -327,6 +335,115 @@ pub struct ActiveConversionInfo {
     pub action_display: String,
     pub progress: f32,
     pub eta_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct MobileDownloadUiState {
+    pub active: bool,
+    pub available: bool,
+    pub url: String,
+    pub qr_svg_path: String,
+    pub qr_size: usize,
+    pub apk_size_bytes: u64,
+    pub version: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub expires_at_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct MobilePairingUiState {
+    pub active: bool,
+    pub qr_json: String,
+    pub qr_svg_path: String,
+    pub qr_size: usize,
+    pub pc_name: String,
+    pub expires_in_secs: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub expires_at_unix: u64,
+}
+
+pub fn local_state_dir() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(base).join("FileUC")
+}
+
+pub fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => format!("{name}.tmp.{pid}.{seq}"),
+        None => format!("fileuc.tmp.{pid}.{seq}"),
+    };
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(path);
+        if let Err(err2) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(std::io::Error::new(err.kind(), format!("{err} ({err2})")));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct PairingQrPayload {
+    pub v: u8,
+    pub id: String,
+    pub name: String,
+    pub addrs: Vec<String>,
+    pub fp: String,
+    pub secret: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct PairRequest {
+    pub secret: String,
+    pub device_id: String,
+    pub device_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct PairResponse {
+    pub pc_id: String,
+    pub pc_name: String,
+    pub device_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct ClipboardPushPayload {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(tag = "type", rename_all = "snake_case"))]
+pub enum SyncPushEvent {
+    Ping,
+    Clipboard {
+        text: String,
+        is_link: bool,
+    },
+    FileOffer {
+        offer_id: String,
+        file_name: String,
+        file_size: u64,
+        download_path: String,
+        token: String,
+    },
+    Unpaired,
 }
 
 #[cfg(test)]

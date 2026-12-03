@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use fileuc_daemon::autostart::set_auto_start;
+use fileuc_settings::autostart::set_auto_start;
 use fileuc_daemon::dispatcher::{dispatch_cancellable, ConversionRequest, ConversionResult};
 use fileuc_daemon::ipc::{send_message, start_server, IpcMessage};
 use fileuc_daemon::single_instance::acquire;
@@ -17,6 +17,7 @@ use fileuc_daemon::receive_server::{
 use fileuc_daemon::share_server::{
     start_share_server, start_text_share_server, ShareServerEvent, ShareServerHandle,
 };
+use fileuc_daemon::sync_server::{SyncServerEvent, SyncServerHandle};
 use fileuc_hud::donut_geometry::HitResult;
 use fileuc_hud::drop_target::DropTargetEvent;
 use fileuc_hud::alert_card::{render_alert_card, AlertCardState};
@@ -25,11 +26,16 @@ use fileuc_hud::font::FontContext;
 use fileuc_hud::hud_window::HudWindow;
 use fileuc_hud::password_card::{render_password_card, PasswordCardMode, PasswordCardState};
 use fileuc_hud::progress_ring::ProgressTracker;
-use fileuc_hud::qr_card::{format_file_size, render_qr_card, QrCardMode, QrCardState, QrShareTab};
+use fileuc_hud::qr_card::{
+    format_file_size, render_qr_card, QrCardMode, QrCardState, QrPairedDeviceBtn, QrShareTab,
+};
 use fileuc_hud::quick_qr_card::{render_quick_qr_card, QuickQrCardState, QuickQrTab};
 use fileuc_hud::reduce_size_card::{render_reduce_size_card, ReduceSizeCardState};
 use fileuc_hud::renderer::{render_donut, render_progress, DonutState};
-use fileuc_hud::search_hud::{expand_to_leaf_actions, render_search_hud, ClipboardPreview, SearchHudState};
+use fileuc_hud::search_hud::{
+    expand_to_leaf_actions, render_search_hud, ClipboardPreview, PairedDeviceChip,
+    SearchChipAction, SearchHudState,
+};
 use fileuc_hud::smart_filter::filter_actions;
 use fileuc_hud::theme::Theme;
 use fileuc_settings::store::SettingsStore;
@@ -152,6 +158,44 @@ fn main() {
     let should_quit = Arc::new(AtomicBool::new(false));
     let settings_changed = Arc::new(AtomicBool::new(false));
 
+    // Initialize mobile companion sync server (persistent pinned TLS + mDNS when paired)
+    let sync_server: Option<Arc<SyncServerHandle>> = {
+        let mut st = current_settings.lock().unwrap();
+        let mut settings_dirty = false;
+        if st.sync_device_id.is_empty() {
+            st.sync_device_id = fileuc_daemon::share_server::generate_token();
+            settings_dirty = true;
+        }
+        let pc_id = st.sync_device_id.clone();
+        let preferred_port = st.mobile_sync_port;
+        let paired_devices = st.paired_devices.clone();
+        let save_dir = st.effective_receive_folder();
+        match SyncServerHandle::start(pc_id, preferred_port, paired_devices, save_dir) {
+            Ok(handle) => {
+                if st.mobile_sync_port != Some(handle.port) {
+                    st.mobile_sync_port = Some(handle.port);
+                    settings_dirty = true;
+                }
+                if settings_dirty {
+                    let _ = settings_store.save(&st);
+                }
+                Some(Arc::new(handle))
+            }
+            Err(err) => {
+                eprintln!("[FileUC] Failed to start mobile sync server: {err}");
+                if settings_dirty {
+                    let _ = settings_store.save(&st);
+                }
+                None
+            }
+        }
+    };
+
+    // Initialize mobile companion download server slot (on-demand local Wi-Fi portal)
+    fileuc_daemon::apk_server::clear_download_state_file();
+    let apk_server: Arc<Mutex<Option<fileuc_daemon::apk_server::ApkServerHandle>>> =
+        Arc::new(Mutex::new(None));
+
     // Initialize SettingsController
     let settings_store_cb = settings_store.clone();
     let current_settings_cb = current_settings.clone();
@@ -181,6 +225,8 @@ fn main() {
     let settings_for_ipc = current_settings.clone();
     let settings_store_ipc = settings_store.clone();
     let settings_changed_ipc = settings_changed.clone();
+    let sync_for_ipc = sync_server.clone();
+    let apk_for_ipc = apk_server.clone();
     let quit_flag = should_quit.clone();
     let cancel_requested = Arc::new(AtomicBool::new(false));
     let cancel_requested_ipc = cancel_requested.clone();
@@ -190,21 +236,86 @@ fn main() {
             let st = settings_for_ipc.lock().unwrap().clone();
             ctrl_for_ipc.show(st);
         }
-        IpcMessage::OpenSettingsTab(tab) => {
-            let st = settings_for_ipc.lock().unwrap().clone();
-            ctrl_for_ipc.show_tab(st, tab);
-        }
         IpcMessage::ReloadSettings => {
             let loaded = settings_store_ipc.load();
-            *settings_for_ipc.lock().unwrap() = loaded.clone();
+            *settings_for_ipc.lock().unwrap_or_else(|e| e.into_inner()) = loaded.clone();
             let _ = set_auto_start(loaded.auto_start);
             settings_changed_ipc.store(true, Ordering::Release);
         }
         IpcMessage::ToggleService(enabled) => {
-            let mut st = settings_for_ipc.lock().unwrap();
-            st.service_enabled = enabled;
-            let _ = settings_store_ipc.save(&st);
+            if let Ok((updated, _)) = settings_store_ipc.update(|st| {
+                st.service_enabled = enabled;
+            }) {
+                *settings_for_ipc.lock().unwrap_or_else(|e| e.into_inner()) = updated;
+            } else {
+                let mut st = settings_for_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                st.service_enabled = enabled;
+                let _ = settings_store_ipc.save(&st);
+            }
             settings_changed_ipc.store(true, Ordering::Release);
+        }
+        IpcMessage::StartMobilePairing => {
+            if let Some(ref sync) = sync_for_ipc {
+                let _ = sync.start_pairing();
+            }
+        }
+        IpcMessage::StopMobilePairing => {
+            if let Some(ref sync) = sync_for_ipc {
+                sync.stop_pairing();
+            }
+        }
+        IpcMessage::StartMobileDownloadServer => {
+            let apk_bg = apk_for_ipc.clone();
+            std::thread::spawn(move || {
+                fileuc_daemon::apk_server::start_or_refresh(&apk_bg);
+            });
+        }
+        IpcMessage::StopMobileDownloadServer => {
+            fileuc_daemon::apk_server::schedule_grace_stop(&apk_for_ipc);
+        }
+        IpcMessage::UnpairMobileDevice(device_id) => {
+            let st_snapshot = if let Ok((updated, _)) = settings_store_ipc.update(|st| {
+                st.paired_devices.retain(|d| d.device_id != device_id);
+            }) {
+                *settings_for_ipc.lock().unwrap_or_else(|e| e.into_inner()) = updated.clone();
+                updated
+            } else {
+                let mut st = settings_for_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                st.paired_devices.retain(|d| d.device_id != device_id);
+                let _ = settings_store_ipc.save(&st);
+                st.clone()
+            };
+            if let Some(ref sync) = sync_for_ipc {
+                let receive_folder = st_snapshot.effective_receive_folder();
+                sync.update_settings(st_snapshot.paired_devices, receive_folder);
+            }
+            settings_changed_ipc.store(true, Ordering::Release);
+        }
+        IpcMessage::RenameMobileDevice(device_id, new_name) => {
+            let trimmed = new_name.trim();
+            if !trimmed.is_empty() {
+                if let Ok((updated, _)) = settings_store_ipc.update(|st| {
+                    for d in &mut st.paired_devices {
+                        if d.device_id == device_id {
+                            d.device_name = trimmed.to_string();
+                        }
+                    }
+                }) {
+                    *settings_for_ipc.lock().unwrap_or_else(|e| e.into_inner()) = updated;
+                } else {
+                    let mut st = settings_for_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                    for d in &mut st.paired_devices {
+                        if d.device_id == device_id {
+                            d.device_name = trimmed.to_string();
+                        }
+                    }
+                    let _ = settings_store_ipc.save(&st);
+                }
+                if let Some(ref sync) = sync_for_ipc {
+                    sync.rename_device(&device_id, trimmed);
+                }
+                settings_changed_ipc.store(true, Ordering::Release);
+            }
         }
         IpcMessage::CancelActiveConversion => {
             cancel_requested_ipc.store(true, Ordering::SeqCst);
@@ -276,12 +387,13 @@ fn main() {
     let mut search_clipboard_link_url: Option<String> = None;
     let mut search_clipboard_share_text: Option<(String, bool)> = None;
     let mut search_clipboard_override_save_dir: Option<PathBuf> = None;
+    let mut active_share_text: Option<(String, bool)> = None;
+    let mut pending_search_target_device: Option<(String, String)> = None;
     let mut file_picker_rx: Option<mpsc::Receiver<Option<Vec<PathBuf>>>> = None;
     let mut password_card_state: Option<PasswordCardState> = None;
     let mut reduce_size_card_state: Option<ReduceSizeCardState> = None;
     let mut bulk_rename_card_state: Option<BulkRenameCardState> = None;
     let mut alert_card_state: Option<AlertCardState> = None;
-    let mut pinggy_tunnel: Option<fileuc_daemon::pinggy::PinggyTunnel> = None;
     let mut cloudflare_tunnel: Option<fileuc_daemon::cloudflared::CloudflareTunnel> = None;
     let mut cloudflared_dl_rx: Option<mpsc::Receiver<fileuc_daemon::cloudflared::DownloadProgress>> = None;
     let mut share_server: Option<ShareServerHandle> = None;
@@ -358,7 +470,7 @@ fn main() {
         let mut submit_password = false;
         let mut submit_reduce_size = false;
         let mut submit_bulk_rename = false;
-        let mut submit_search_action: Option<ConversionAction> = None;
+        let mut submit_search_chip: Option<SearchChipAction> = None;
 
         // Sync trigger modifier, theme, tray, quick QR shortcut and service state dynamically only when changed
         if settings_changed.swap(false, Ordering::Acquire) {
@@ -388,6 +500,21 @@ fn main() {
             if let Some(ref mut t) = tray {
                 t.set_service_enabled(cached_service_enabled);
             }
+            if let Some(ref sync) = sync_server {
+                sync.update_settings(st.paired_devices.clone(), st.effective_receive_folder());
+            }
+            if let Some(ref mut card) = qr_card_state {
+                card.set_paired_buttons(build_qr_paired_buttons(&st, sync_server.as_ref()));
+                let (l, t, w, h) = card.card_bounds(hud_center.0 as f32, hud_center.1 as f32);
+                set_mouse_capture_rect(Some((l as i32, t as i32, (l + w) as i32, (t + h) as i32)));
+                qr_card_dirty = true;
+            }
+            if let Some(ref mut state) = search_hud_state {
+                state.set_paired_devices(&build_search_paired_chips(&st, sync_server.as_ref()), &fonts);
+                let (l, t, w, h) = state.overall_bounds(hud_center.0 as f32, hud_center.1 as f32);
+                set_mouse_capture_rect(Some((l as i32, t as i32, (l + w) as i32, (t + h) as i32)));
+                search_hud_dirty = true;
+            }
         }
 
         let service_enabled = cached_service_enabled;
@@ -407,19 +534,30 @@ fn main() {
             match tray_event {
                 fileuc_daemon::tray::TrayEvent::OpenSettings => {
                     let st = current_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    settings_controller.show(st);
+                    settings_controller.show_tab(st, 0);
+                }
+                fileuc_daemon::tray::TrayEvent::OpenPreferences => {
+                    let st = current_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    settings_controller.show_tab(st, 2);
                 }
                 fileuc_daemon::tray::TrayEvent::ReceiveFiles => {
-                    if let Some(ref mut d) = donut_state {
-                        let _ = d;
-                    }
-                    donut_state = None;
-                    dismiss_quick_qr_card(&mut quick_qr_card_state, &mut hud);
-                    dismiss_search_hud(&mut search_hud_state, &mut hud, &mut current_files, &mut current_actions);
-                    dismiss_password_card(&mut password_card_state, &mut hud, &mut current_files, &mut current_actions);
-                    dismiss_reduce_size_card(&mut reduce_size_card_state, &mut hud, &mut current_files, &mut current_actions);
-                    dismiss_bulk_rename_card(&mut bulk_rename_card_state, &mut hud, &mut current_files, &mut current_actions);
-                    dismiss_alert_card(&mut alert_card_state, &mut hud, &mut current_files, &mut current_actions);
+                    dismiss_all_cards(
+                        &mut donut_state,
+                        &mut quick_qr_card_state,
+                        &mut search_hud_state,
+                        &mut password_card_state,
+                        &mut reduce_size_card_state,
+                        &mut bulk_rename_card_state,
+                        &mut alert_card_state,
+                        &mut qr_card_state,
+                        &mut share_server,
+                        &mut receive_server,
+                        &mut cloudflare_tunnel,
+                        &mut hud,
+                        &mut current_files,
+                        &mut current_actions,
+                    );
+                    active_share_text = None;
                     let st = current_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     launch_receive_qr_card(
                         &st,
@@ -431,27 +569,56 @@ fn main() {
                         &mut qr_card_state,
                         &mut share_server,
                         &mut receive_server,
-                        &mut pinggy_tunnel,
                         &mut cloudflare_tunnel,
                         &mut current_files,
                         &mut current_actions,
                         &mut progress_tracker,
                     );
                 }
+                fileuc_daemon::tray::TrayEvent::SendFiles => {
+                    dismiss_all_cards(
+                        &mut donut_state,
+                        &mut quick_qr_card_state,
+                        &mut search_hud_state,
+                        &mut password_card_state,
+                        &mut reduce_size_card_state,
+                        &mut bulk_rename_card_state,
+                        &mut alert_card_state,
+                        &mut qr_card_state,
+                        &mut share_server,
+                        &mut receive_server,
+                        &mut cloudflare_tunnel,
+                        &mut hud,
+                        &mut current_files,
+                        &mut current_actions,
+                    );
+                    active_share_text = None;
+                    pending_search_target_device = None;
+                    fileuc_daemon::clipboard::cleanup_clipboard_temp_files();
+                    if let Some(rx) = spawn_multi_file_picker(main_thread_id) {
+                        file_picker_rx = Some(rx);
+                    }
+                }
                 fileuc_daemon::tray::TrayEvent::ToggleService => {
-                    let new_val = {
+                    let new_val = if let Ok((updated, val)) = settings_store.update(|st| {
+                        st.service_enabled = !st.service_enabled;
+                        st.service_enabled
+                    }) {
+                        *current_settings.lock().unwrap_or_else(|e| e.into_inner()) = updated;
+                        val
+                    } else {
                         let mut st = current_settings.lock().unwrap_or_else(|e| e.into_inner());
                         st.service_enabled = !st.service_enabled;
                         let _ = settings_store.save(&st);
                         st.service_enabled
                     };
                     settings_changed.store(true, Ordering::Release);
-                    settings_controller.set_service_enabled(new_val);
                     if let Some(ref mut t) = tray {
                         t.set_service_enabled(new_val);
                     }
                 }
                 fileuc_daemon::tray::TrayEvent::Exit => {
+                    tray = None;
                     settings_controller.quit();
                     should_quit.store(true, Ordering::SeqCst);
                     break;
@@ -506,11 +673,8 @@ fn main() {
                         let rel_x = (x - hud_center.0) as f32;
                         let rel_y = (y - hud_center.1) as f32;
                         if let Some(chip_idx) = state.hit_test_chip(rel_x, rel_y) {
-                            if chip_idx < state.matched_actions.len() {
-                                let action = state.matched_actions[chip_idx];
-                                if state.supported_actions.contains(&action) {
-                                    submit_search_action = Some(action);
-                                }
+                            if let Some(chip_action) = state.chip_action_at(chip_idx) {
+                                submit_search_chip = Some(chip_action);
                             }
                         } else if !state.hit_test_search_bar(rel_x, rel_y) {
                             dismiss_search_hud(
@@ -659,11 +823,11 @@ fn main() {
                         let cx = hud.size() as f32 / 2.0;
                         let cy = hud.size() as f32 / 2.0;
                         if card.hit_test_close(rel_x, rel_y, cx, cy) {
+                            active_share_text = None;
                             dismiss_qr_card(
                                 &mut qr_card_state,
                                 &mut share_server,
                                 &mut receive_server,
-                                &mut pinggy_tunnel,
                                 &mut cloudflare_tunnel,
                                 &mut hud,
                                 &mut current_files,
@@ -671,6 +835,7 @@ fn main() {
                             );
                         } else if card.hit_test_copy_btn(rel_x, rel_y, cx, cy) {
                             if card.is_open_folder_active() {
+                                active_share_text = None;
                                 if let Some(ref target) = card.received_target_path {
                                     open_in_explorer_select(target);
                                 }
@@ -678,7 +843,6 @@ fn main() {
                                     &mut qr_card_state,
                                     &mut share_server,
                                     &mut receive_server,
-                                    &mut pinggy_tunnel,
                                     &mut cloudflare_tunnel,
                                     &mut hud,
                                     &mut current_files,
@@ -703,9 +867,6 @@ fn main() {
                                         if let Some(mut c) = cloudflare_tunnel.take() {
                                             c.stop();
                                         }
-                                        if let Some(mut p) = pinggy_tunnel.take() {
-                                            p.stop();
-                                        }
                                         card.switch_tab(QrShareTab::Local);
                                         qr_card_dirty = true;
                                     }
@@ -719,6 +880,53 @@ fn main() {
                                                 &mut cloudflare_tunnel,
                                             );
                                         }
+                                        qr_card_dirty = true;
+                                    }
+                                }
+                            }
+                        } else if let Some(dev_idx) = card.hit_test_device_btn(rel_x, rel_y, cx, cy) {
+                            if let Some(btn) = card.paired_buttons.get(dev_idx).cloned() {
+                                if btn.is_online {
+                                    let pushed = if let Some((ref text, is_link)) = active_share_text {
+                                        sync_server
+                                            .as_ref()
+                                            .map_or(false, |s| s.push_clipboard_to_device(&btn.device_id, text, is_link))
+                                    } else if !current_files.is_empty() {
+                                        sync_server
+                                            .as_ref()
+                                            .and_then(|s| s.push_files_to_device(&btn.device_id, &current_files).ok())
+                                            .unwrap_or(false)
+                                    } else {
+                                        false
+                                    };
+
+                                    if pushed {
+                                        active_share_text = None;
+                                        dismiss_qr_card(
+                                            &mut qr_card_state,
+                                            &mut share_server,
+                                            &mut receive_server,
+                                            &mut cloudflare_tunnel,
+                                            &mut hud,
+                                            &mut current_files,
+                                            &mut current_actions,
+                                        );
+                                        let mut tracker = ProgressTracker::new();
+                                        tracker.mark_success();
+                                        render_progress(&tracker, &cached_theme, &fonts, hud.dpi_scale(), &mut pixmap);
+                                        hud.repaint(&pixmap);
+                                        progress_tracker = Some(tracker);
+                                        let half = (44.0 * hud.dpi_scale()) as i32;
+                                        set_mouse_capture_rect(Some((
+                                            hud_center.0 - half,
+                                            hud_center.1 - half,
+                                            hud_center.0 + half,
+                                            hud_center.1 + half,
+                                        )));
+                                        hud.show();
+                                    } else {
+                                        let st = current_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                        card.set_paired_buttons(build_qr_paired_buttons(&st, sync_server.as_ref()));
                                         qr_card_dirty = true;
                                     }
                                 }
@@ -913,18 +1121,29 @@ fn main() {
                         let tab_hov = card.hit_test_tab(rel_x, rel_y, cx, cy);
                         let copy_hov = card.hit_test_copy_btn(rel_x, rel_y, cx, cy);
                         let dl_hov = card.hit_test_download_btn(rel_x, rel_y, cx, cy);
+                        let raw_dev_hov = card.hit_test_device_btn(rel_x, rel_y, cx, cy);
+                        let dev_hov = raw_dev_hov.filter(|&i| {
+                            card.paired_buttons.get(i).map_or(false, |b| b.is_online)
+                        });
                         if card.is_close_hovered != close_hov
                             || card.hovered_tab != tab_hov
                             || card.is_copy_hovered != copy_hov
                             || card.is_download_btn_hovered != dl_hov
+                            || card.hovered_device_idx != dev_hov
                         {
                             card.is_close_hovered = close_hov;
                             card.hovered_tab = tab_hov;
                             card.is_copy_hovered = copy_hov;
                             card.is_download_btn_hovered = dl_hov;
+                            card.hovered_device_idx = dev_hov;
                             qr_card_dirty = true;
                         }
-                        if close_hov || tab_hov.is_some() || copy_hov || (card.tab == QrShareTab::Internet && !card.is_cloudflared_installed && dl_hov) {
+                        if close_hov
+                            || tab_hov.is_some()
+                            || copy_hov
+                            || dev_hov.is_some()
+                            || (card.tab == QrShareTab::Internet && !card.is_cloudflared_installed && dl_hov)
+                        {
                             is_hand = true;
                         }
                     } else if let Some(ref tracker) = progress_tracker {
@@ -997,10 +1216,8 @@ fn main() {
                         } else if vk == 0x27 || vk == 0x28 { // Right or Down arrow
                             state.select_next_chip();
                         } else if vk == 0x0D { // VK_RETURN
-                            if let Some(action) = state.best_match_action() {
-                                if state.supported_actions.contains(&action) {
-                                    submit_search_action = Some(action);
-                                }
+                            if let Some(chip_action) = state.selected_chip_action() {
+                                submit_search_chip = Some(chip_action);
                             }
                         } else if let Some(c) = ch {
                             if !mods.contains(Modifiers::CTRL) && !mods.contains(Modifiers::ALT) {
@@ -1116,56 +1333,22 @@ fn main() {
                             continue;
                         }
 
-                        if donut_state.is_some() {
-                            donut_state = None;
-                            hud.hide();
-                            current_files.clear();
-                            current_actions.clear();
-                        }
-                        if search_hud_state.is_some() {
-                            dismiss_search_hud(
-                                &mut search_hud_state,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
-                        if password_card_state.is_some() {
-                            dismiss_password_card(
-                                &mut password_card_state,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
-                        if reduce_size_card_state.is_some() {
-                            dismiss_reduce_size_card(
-                                &mut reduce_size_card_state,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
-                        if bulk_rename_card_state.is_some() {
-                            dismiss_bulk_rename_card(
-                                &mut bulk_rename_card_state,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
-                        if qr_card_state.is_some() {
-                            dismiss_qr_card(
-                                &mut qr_card_state,
-                                &mut share_server,
-                                &mut receive_server,
-                                &mut pinggy_tunnel,
-                                &mut cloudflare_tunnel,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
+                        dismiss_all_cards(
+                            &mut donut_state,
+                            &mut quick_qr_card_state,
+                            &mut search_hud_state,
+                            &mut password_card_state,
+                            &mut reduce_size_card_state,
+                            &mut bulk_rename_card_state,
+                            &mut alert_card_state,
+                            &mut qr_card_state,
+                            &mut share_server,
+                            &mut receive_server,
+                            &mut cloudflare_tunnel,
+                            &mut hud,
+                            &mut current_files,
+                            &mut current_actions,
+                        );
 
                         launch_quick_qr_card(
                             None,
@@ -1192,7 +1375,6 @@ fn main() {
                                 &mut qr_card_state,
                                 &mut share_server,
                                 &mut receive_server,
-                                &mut pinggy_tunnel,
                                 &mut cloudflare_tunnel,
                                 &mut hud,
                                 &mut current_files,
@@ -1201,47 +1383,22 @@ fn main() {
                             continue;
                         }
 
-                        if donut_state.is_some() {
-                            donut_state = None;
-                            hud.hide();
-                            current_files.clear();
-                            current_actions.clear();
-                        }
-                        if quick_qr_card_state.is_some() {
-                            dismiss_quick_qr_card(&mut quick_qr_card_state, &mut hud);
-                        }
-                        if search_hud_state.is_some() {
-                            dismiss_search_hud(
-                                &mut search_hud_state,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
-                        if password_card_state.is_some() {
-                            dismiss_password_card(
-                                &mut password_card_state,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
-                        if reduce_size_card_state.is_some() {
-                            dismiss_reduce_size_card(
-                                &mut reduce_size_card_state,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
-                        if bulk_rename_card_state.is_some() {
-                            dismiss_bulk_rename_card(
-                                &mut bulk_rename_card_state,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
+                        dismiss_all_cards(
+                            &mut donut_state,
+                            &mut quick_qr_card_state,
+                            &mut search_hud_state,
+                            &mut password_card_state,
+                            &mut reduce_size_card_state,
+                            &mut bulk_rename_card_state,
+                            &mut alert_card_state,
+                            &mut qr_card_state,
+                            &mut share_server,
+                            &mut receive_server,
+                            &mut cloudflare_tunnel,
+                            &mut hud,
+                            &mut current_files,
+                            &mut current_actions,
+                        );
                         let st = current_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         launch_receive_qr_card(
                             &st,
@@ -1253,7 +1410,6 @@ fn main() {
                             &mut qr_card_state,
                             &mut share_server,
                             &mut receive_server,
-                            &mut pinggy_tunnel,
                             &mut cloudflare_tunnel,
                             &mut current_files,
                             &mut current_actions,
@@ -1274,51 +1430,22 @@ fn main() {
                             continue;
                         }
 
-                        if donut_state.is_some() {
-                            donut_state = None;
-                            hud.hide();
-                            current_files.clear();
-                            current_actions.clear();
-                        }
-                        if quick_qr_card_state.is_some() {
-                            dismiss_quick_qr_card(&mut quick_qr_card_state, &mut hud);
-                        }
-                        if password_card_state.is_some() {
-                            dismiss_password_card(
-                                &mut password_card_state,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
-                        if reduce_size_card_state.is_some() {
-                            dismiss_reduce_size_card(
-                                &mut reduce_size_card_state,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
-                        if bulk_rename_card_state.is_some() {
-                            dismiss_bulk_rename_card(
-                                &mut bulk_rename_card_state,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
-                        if qr_card_state.is_some() {
-                            dismiss_qr_card(
-                                &mut qr_card_state,
-                                &mut share_server,
-                                &mut receive_server,
-                                &mut pinggy_tunnel,
-                                &mut cloudflare_tunnel,
-                                &mut hud,
-                                &mut current_files,
-                                &mut current_actions,
-                            );
-                        }
+                        dismiss_all_cards(
+                            &mut donut_state,
+                            &mut quick_qr_card_state,
+                            &mut search_hud_state,
+                            &mut password_card_state,
+                            &mut reduce_size_card_state,
+                            &mut bulk_rename_card_state,
+                            &mut alert_card_state,
+                            &mut qr_card_state,
+                            &mut share_server,
+                            &mut receive_server,
+                            &mut cloudflare_tunnel,
+                            &mut hud,
+                            &mut current_files,
+                            &mut current_actions,
+                        );
 
                         let detected = fileuc_daemon::explorer::get_selected_files();
                         let mut valid_files: Vec<PathBuf> = detected
@@ -1471,7 +1598,11 @@ fn main() {
                         let mut state = SearchHudState::new_with_ext(&actions, &sample_ext, hud.dpi_scale(), flip_above, &fonts);
                         state.clipboard_title = clipboard_title;
                         state.clipboard_subtitle = clipboard_subtitle;
-                        state.is_clipboard_link = is_clipboard_link;
+                        let st = current_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let paired_chips = build_search_paired_chips(&st, sync_server.as_ref());
+                        if !paired_chips.is_empty() {
+                            state.set_paired_devices(&paired_chips, &fonts);
+                        }
                         if let Some(preview) = clipboard_preview {
                             state.set_clipboard_preview(preview, &fonts);
                         } else {
@@ -1772,6 +1903,7 @@ fn main() {
                                             &mut bulk_rename_card_dirty,
                                             &mut qr_card_state,
                                             &mut share_server,
+                                            sync_server.as_ref(),
                                             &mut progress_tracker,
                                             &mut conversion_in_flight,
                                             &shared_conversion_state,
@@ -1804,6 +1936,7 @@ fn main() {
                                 &mut bulk_rename_card_dirty,
                                 &mut qr_card_state,
                                 &mut share_server,
+                                sync_server.as_ref(),
                                 &mut progress_tracker,
                                 &mut conversion_in_flight,
                                 &shared_conversion_state,
@@ -1874,6 +2007,7 @@ fn main() {
                                     &mut bulk_rename_card_dirty,
                                     &mut qr_card_state,
                                     &mut share_server,
+                                    sync_server.as_ref(),
                                     &mut progress_tracker,
                                     &mut conversion_in_flight,
                                     &shared_conversion_state,
@@ -2019,7 +2153,7 @@ fn main() {
         }
 
         // 3.10. Process Search HUD Action Submission
-        if let Some(action) = submit_search_action.take() {
+        if let Some(chip_action) = submit_search_chip.take() {
             set_key_capture(false);
             set_mouse_capture_rect(None);
             let _clip_link_url = search_clipboard_link_url.take();
@@ -2027,9 +2161,113 @@ fn main() {
             let clip_save_dir = search_clipboard_override_save_dir.take();
             search_hud_state = None;
 
+            if let SearchChipAction::SendToPairedDevice(target) = chip_action {
+                let st = current_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if clip_share_text.is_none() && current_files.is_empty() {
+                    // Empty Ctrl+Space HUD: pick files first, then send directly to this paired device
+                    hud.hide();
+                    active_share_text = None;
+                    pending_search_target_device = Some((target.device_id, target.device_name));
+                    fileuc_daemon::clipboard::cleanup_clipboard_temp_files();
+                    if let Some(rx) = spawn_multi_file_picker(main_thread_id) {
+                        file_picker_rx = Some(rx);
+                    } else {
+                        pending_search_target_device = None;
+                    }
+                    continue;
+                }
+
+                let is_still_paired = st.paired_devices.iter().any(|d| d.device_id == target.device_id);
+                if let Some((ref text, is_link)) = clip_share_text {
+                    let is_online = is_still_paired
+                        && sync_server.as_ref().map_or(false, |s| s.is_device_online(&target.device_id));
+                    let pushed = is_online
+                        && sync_server
+                            .as_ref()
+                            .map_or(false, |s| s.push_clipboard_to_device(&target.device_id, text, is_link));
+                    if pushed {
+                        current_files.clear();
+                        current_actions.clear();
+                        active_share_text = None;
+                        fileuc_daemon::clipboard::cleanup_clipboard_temp_files();
+                        let mut tracker = ProgressTracker::new();
+                        tracker.mark_success();
+                        progress_tracker = Some(tracker);
+                        let half = (44.0 * hud.dpi_scale()) as i32;
+                        set_mouse_capture_rect(Some((
+                            hud_center.0 - half,
+                            hud_center.1 - half,
+                            hud_center.0 + half,
+                            hud_center.1 + half,
+                        )));
+                        hud.show();
+                    } else {
+                        let _ = open_text_share_qr_card(
+                            text,
+                            is_link,
+                            true,
+                            &st,
+                            sync_server.as_ref(),
+                            &mut hud,
+                            hud_center,
+                            &mut pixmap,
+                            &cached_theme,
+                            &fonts,
+                            &mut qr_card_state,
+                            &mut share_server,
+                            &mut cloudflare_tunnel,
+                            &mut current_files,
+                            &mut current_actions,
+                            &mut active_share_text,
+                            &mut progress_tracker,
+                        );
+                    }
+                    continue;
+                }
+
+                let files_to_send = current_files.clone();
+                dispatch_files_to_paired_device(
+                    &target.device_id,
+                    files_to_send,
+                    Arc::new(st),
+                    &mut hud,
+                    hud_center,
+                    &mut pixmap,
+                    &cached_theme,
+                    &fonts,
+                    &mut alert_card_state,
+                    &mut alert_card_dirty,
+                    &mut password_card_state,
+                    &mut password_card_dirty,
+                    &mut reduce_size_card_state,
+                    &mut reduce_size_card_dirty,
+                    &mut bulk_rename_card_state,
+                    &mut bulk_rename_card_dirty,
+                    &mut qr_card_state,
+                    &mut share_server,
+                    &receive_server,
+                    &mut cloudflare_tunnel,
+                    sync_server.as_ref(),
+                    &mut current_files,
+                    &mut current_actions,
+                    &mut active_share_text,
+                    &mut progress_tracker,
+                    &mut conversion_in_flight,
+                    &shared_conversion_state,
+                    &mut active_conversion_summary,
+                    &mut active_conversion_action,
+                );
+                continue;
+            }
+
+            let SearchChipAction::Conversion(action) = chip_action else {
+                continue;
+            };
+
             if action == ConversionAction::QuickQr {
                 current_files.clear();
                 current_actions.clear();
+                active_share_text = None;
                 launch_quick_qr_card(
                     None,
                     &detected_wifi_ssid,
@@ -2047,6 +2285,7 @@ fn main() {
             if action == ConversionAction::ReceiveFiles {
                 current_files.clear();
                 current_actions.clear();
+                active_share_text = None;
                 fileuc_daemon::clipboard::cleanup_clipboard_temp_files();
                 let st = current_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 launch_receive_qr_card(
@@ -2059,7 +2298,6 @@ fn main() {
                     &mut qr_card_state,
                     &mut share_server,
                     &mut receive_server,
-                    &mut pinggy_tunnel,
                     &mut cloudflare_tunnel,
                     &mut current_files,
                     &mut current_actions,
@@ -2072,6 +2310,8 @@ fn main() {
                 hud.hide();
                 current_files.clear();
                 current_actions.clear();
+                active_share_text = None;
+                pending_search_target_device = None;
                 fileuc_daemon::clipboard::cleanup_clipboard_temp_files();
                 if let Some(rx) = spawn_multi_file_picker(main_thread_id) {
                     file_picker_rx = Some(rx);
@@ -2081,57 +2321,26 @@ fn main() {
 
             if action == ConversionAction::Share {
                 if let Some((text, is_link)) = clip_share_text {
-                    current_files.clear();
-                    current_actions.clear();
-                    fileuc_daemon::clipboard::cleanup_clipboard_temp_files();
-                    if hud.size() != pixmap.width() {
-                        pixmap = tiny_skia::Pixmap::new(hud.size(), hud.size()).unwrap();
-                    }
-                    let dpi_scale = hud.dpi_scale();
-                    match start_text_share_server(&text, is_link).and_then(|handle| {
-                        QrCardState::new_with_mode(
-                            &handle.url,
-                            &handle.file_name,
-                            &format_file_size(handle.file_size),
-                            QrCardMode::SendText,
-                            dpi_scale,
-                        )
-                        .map(|mut state| {
-                            state.is_cloudflared_installed =
-                                fileuc_daemon::cloudflared::is_cloudflared_installed();
-                            (handle, state)
-                        })
-                    }) {
-                        Ok((handle, state)) => {
-                            let (l, t, w, h) =
-                                state.card_bounds(hud_center.0 as f32, hud_center.1 as f32);
-                            set_mouse_capture_rect(Some((
-                                l as i32,
-                                t as i32,
-                                (l + w) as i32,
-                                (t + h) as i32,
-                            )));
-                            set_key_capture(false);
-                            render_qr_card(&state, &cached_theme, &fonts, &mut pixmap);
-                            hud.repaint(&pixmap);
-                            hud.show();
-                            qr_card_state = Some(state);
-                            share_server = Some(handle);
-                        }
-                        Err(err) => {
-                            let mut tracker = ProgressTracker::new();
-                            tracker.mark_failure(err);
-                            progress_tracker = Some(tracker);
-                            let half = (44.0 * dpi_scale) as i32;
-                            set_mouse_capture_rect(Some((
-                                hud_center.0 - half,
-                                hud_center.1 - half,
-                                hud_center.0 + half,
-                                hud_center.1 + half,
-                            )));
-                            hud.show();
-                        }
-                    }
+                    let st = current_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let _ = open_text_share_qr_card(
+                        &text,
+                        is_link,
+                        false,
+                        &st,
+                        sync_server.as_ref(),
+                        &mut hud,
+                        hud_center,
+                        &mut pixmap,
+                        &cached_theme,
+                        &fonts,
+                        &mut qr_card_state,
+                        &mut share_server,
+                        &mut cloudflare_tunnel,
+                        &mut current_files,
+                        &mut current_actions,
+                        &mut active_share_text,
+                        &mut progress_tracker,
+                    );
                     continue;
                 }
             }
@@ -2164,6 +2373,7 @@ fn main() {
                 &mut bulk_rename_card_dirty,
                 &mut qr_card_state,
                 &mut share_server,
+                sync_server.as_ref(),
                 &mut progress_tracker,
                 &mut conversion_in_flight,
                 &shared_conversion_state,
@@ -2276,23 +2486,6 @@ fn main() {
             }
         }
 
-        // 4.4.1. Process Pinggy Tunnel URL
-        if let Some(ref tunnel) = pinggy_tunnel {
-            while let Ok(res) = tunnel.rx_url.try_recv() {
-                if let Some(ref mut card) = qr_card_state {
-                    match res {
-                        Ok(url) => {
-                            card.set_internet_url(&url);
-                        }
-                        Err(err) => {
-                            card.set_tunnel_error(&err);
-                        }
-                    }
-                    qr_card_dirty = true;
-                }
-            }
-        }
-
         // 4.5. Process Share Server Events
         if let Some(ref server) = share_server {
             while let Ok(event) = server.rx.try_recv() {
@@ -2349,11 +2542,120 @@ fn main() {
             }
         }
 
-        // 4.5.2. Process Native File Picker Result ("Send" chip)
+        // 4.5.1b. Process Mobile Companion Sync Events
+        if let Some(ref sync) = sync_server {
+            while let Some(event) = sync.try_recv() {
+                match event {
+                    SyncServerEvent::DevicePaired(record) => {
+                        let st_snapshot = if let Ok((updated, _)) = settings_store.update(|st| {
+                            st.paired_devices.retain(|d| d.device_id != record.device_id);
+                            st.paired_devices.insert(0, record.clone());
+                        }) {
+                            *current_settings.lock().unwrap_or_else(|e| e.into_inner()) = updated.clone();
+                            sync.update_settings(updated.paired_devices.clone(), updated.effective_receive_folder());
+                            updated
+                        } else {
+                            let mut st = current_settings.lock().unwrap_or_else(|e| e.into_inner());
+                            st.paired_devices.retain(|d| d.device_id != record.device_id);
+                            st.paired_devices.insert(0, record);
+                            let _ = settings_store.save(&st);
+                            sync.update_settings(st.paired_devices.clone(), st.effective_receive_folder());
+                            st.clone()
+                        };
+                        if let Some(ref mut card) = qr_card_state {
+                            card.set_paired_buttons(build_qr_paired_buttons(&st_snapshot, sync_server.as_ref()));
+                            let (l, t, w, h) = card.card_bounds(hud_center.0 as f32, hud_center.1 as f32);
+                            set_mouse_capture_rect(Some((l as i32, t as i32, (l + w) as i32, (t + h) as i32)));
+                            qr_card_dirty = true;
+                        }
+                        if let Some(ref mut state) = search_hud_state {
+                            state.set_paired_devices(&build_search_paired_chips(&st_snapshot, sync_server.as_ref()), &fonts);
+                            let (l, t, w, h) = state.overall_bounds(hud_center.0 as f32, hud_center.1 as f32);
+                            set_mouse_capture_rect(Some((l as i32, t as i32, (l + w) as i32, (t + h) as i32)));
+                            search_hud_dirty = true;
+                        }
+                    }
+                    SyncServerEvent::DeviceUnpaired(device_id) => {
+                        let st_snapshot = if let Ok((updated, _)) = settings_store.update(|st| {
+                            st.paired_devices.retain(|d| d.device_id != device_id);
+                        }) {
+                            *current_settings.lock().unwrap_or_else(|e| e.into_inner()) = updated.clone();
+                            sync.update_settings(updated.paired_devices.clone(), updated.effective_receive_folder());
+                            updated
+                        } else {
+                            let mut st = current_settings.lock().unwrap_or_else(|e| e.into_inner());
+                            st.paired_devices.retain(|d| d.device_id != device_id);
+                            let _ = settings_store.save(&st);
+                            sync.update_settings(st.paired_devices.clone(), st.effective_receive_folder());
+                            st.clone()
+                        };
+                        if let Some(ref mut card) = qr_card_state {
+                            card.set_paired_buttons(build_qr_paired_buttons(&st_snapshot, sync_server.as_ref()));
+                            let (l, t, w, h) = card.card_bounds(hud_center.0 as f32, hud_center.1 as f32);
+                            set_mouse_capture_rect(Some((l as i32, t as i32, (l + w) as i32, (t + h) as i32)));
+                            qr_card_dirty = true;
+                        }
+                        if let Some(ref mut state) = search_hud_state {
+                            state.set_paired_devices(&build_search_paired_chips(&st_snapshot, sync_server.as_ref()), &fonts);
+                            let (l, t, w, h) = state.overall_bounds(hud_center.0 as f32, hud_center.1 as f32);
+                            set_mouse_capture_rect(Some((l as i32, t as i32, (l + w) as i32, (t + h) as i32)));
+                            search_hud_dirty = true;
+                        }
+                    }
+                    SyncServerEvent::FilesReceived { device_name, count, first_path } => {
+                        let title = if count == 1 {
+                            "1 file received".to_string()
+                        } else {
+                            format!("{count} files received")
+                        };
+                        let folder = first_path.parent().map(|p| p.to_path_buf());
+                        let body = folder
+                            .as_ref()
+                            .map(|p| format!("From {device_name} · Saved to {}", p.display()))
+                            .unwrap_or_else(|| format!("From {device_name}"));
+                        if let Some(ref mut t) = tray {
+                            t.show_notification(&title, &body, folder);
+                        } else {
+                            // If tray icon is disabled, still fire a quiet native Windows Toast notification.
+                            std::thread::spawn(move || {
+                                use std::os::windows::process::CommandExt;
+                                const TOAST_PS: &str = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $nodes = $xml.GetElementsByTagName('text'); $nodes[0].InnerText = $env:FILEUC_TOAST_TITLE; $nodes[1].InnerText = $env:FILEUC_TOAST_BODY; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('FileUC').Show([Windows.UI.Notifications.ToastNotification]::new($xml))";
+                                let _ = std::process::Command::new("powershell")
+                                    .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", TOAST_PS])
+                                    .env("FILEUC_TOAST_TITLE", title)
+                                    .env("FILEUC_TOAST_BODY", body)
+                                    .creation_flags(0x08000000)
+                                    .status();
+                            });
+                        }
+                    }
+                    SyncServerEvent::ClipboardReceived { .. } => {
+                        // Clipboard updates silently without showing the HUD success checkmark.
+                    }
+                    SyncServerEvent::PresenceChanged(_) => {
+                        let st = current_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(ref mut card) = qr_card_state {
+                            card.set_paired_buttons(build_qr_paired_buttons(&st, sync_server.as_ref()));
+                            qr_card_dirty = true;
+                        }
+                        if let Some(ref mut state) = search_hud_state {
+                            state.set_paired_devices(&build_search_paired_chips(&st, sync_server.as_ref()), &fonts);
+                            search_hud_dirty = true;
+                        }
+                    }
+                    SyncServerEvent::Error(err) => {
+                        eprintln!("[FileUC Sync] {err}");
+                    }
+                }
+            }
+        }
+
+        // 4.5.2. Process Native File Picker Result ("Send" chip or "Send to <Phone>")
         if let Some(ref rx) = file_picker_rx {
             match rx.try_recv() {
                 Ok(maybe_files) => {
                     file_picker_rx = None;
+                    let target_dev = pending_search_target_device.take();
                     if let Some(picked_files) = maybe_files {
                         if !picked_files.is_empty() {
                             if qr_card_state.is_some() {
@@ -2361,7 +2663,6 @@ fn main() {
                                     &mut qr_card_state,
                                     &mut share_server,
                                     &mut receive_server,
-                                    &mut pinggy_tunnel,
                                     &mut cloudflare_tunnel,
                                     &mut hud,
                                     &mut current_files,
@@ -2377,42 +2678,81 @@ fn main() {
                                 pixmap = tiny_skia::Pixmap::new(hud.size(), hud.size()).unwrap();
                             }
                             let st = Arc::new(current_settings.lock().unwrap_or_else(|e| e.into_inner()).clone());
-                            current_files = picked_files.clone();
-                            execute_conversion_action(
-                                ConversionAction::Share,
-                                picked_files,
-                                st,
-                                hud.dpi_scale(),
-                                hud_center,
-                                &mut alert_card_state,
-                                &mut alert_card_dirty,
-                                &mut password_card_state,
-                                &mut password_card_dirty,
-                                &mut reduce_size_card_state,
-                                &mut reduce_size_card_dirty,
-                                &mut bulk_rename_card_state,
-                                &mut bulk_rename_card_dirty,
-                                &mut qr_card_state,
-                                &mut share_server,
-                                &mut progress_tracker,
-                                &mut conversion_in_flight,
-                                &shared_conversion_state,
-                                &mut active_conversion_summary,
-                                &mut active_conversion_action,
-                            );
-                            if let Some(ref card) = qr_card_state {
-                                render_qr_card(card, &cached_theme, &fonts, &mut pixmap);
-                                hud.repaint(&pixmap);
-                                hud.show();
-                                qr_card_dirty = false;
-                            } else if progress_tracker.is_some() {
-                                hud.show();
+                            if let Some((dev_id, _dev_name)) = target_dev {
+                                dispatch_files_to_paired_device(
+                                    &dev_id,
+                                    picked_files,
+                                    st,
+                                    &mut hud,
+                                    hud_center,
+                                    &mut pixmap,
+                                    &cached_theme,
+                                    &fonts,
+                                    &mut alert_card_state,
+                                    &mut alert_card_dirty,
+                                    &mut password_card_state,
+                                    &mut password_card_dirty,
+                                    &mut reduce_size_card_state,
+                                    &mut reduce_size_card_dirty,
+                                    &mut bulk_rename_card_state,
+                                    &mut bulk_rename_card_dirty,
+                                    &mut qr_card_state,
+                                    &mut share_server,
+                                    &receive_server,
+                                    &mut cloudflare_tunnel,
+                                    sync_server.as_ref(),
+                                    &mut current_files,
+                                    &mut current_actions,
+                                    &mut active_share_text,
+                                    &mut progress_tracker,
+                                    &mut conversion_in_flight,
+                                    &shared_conversion_state,
+                                    &mut active_conversion_summary,
+                                    &mut active_conversion_action,
+                                );
+                            } else {
+                                active_share_text = None;
+                                current_files = picked_files.clone();
+                                execute_conversion_action(
+                                    ConversionAction::Share,
+                                    picked_files,
+                                    st,
+                                    hud.dpi_scale(),
+                                    hud_center,
+                                    &mut alert_card_state,
+                                    &mut alert_card_dirty,
+                                    &mut password_card_state,
+                                    &mut password_card_dirty,
+                                    &mut reduce_size_card_state,
+                                    &mut reduce_size_card_dirty,
+                                    &mut bulk_rename_card_state,
+                                    &mut bulk_rename_card_dirty,
+                                    &mut qr_card_state,
+                                    &mut share_server,
+                                    sync_server.as_ref(),
+                                    &mut progress_tracker,
+                                    &mut conversion_in_flight,
+                                    &shared_conversion_state,
+                                    &mut active_conversion_summary,
+                                    &mut active_conversion_action,
+                                );
+                                if let Some(ref card) = qr_card_state {
+                                    render_qr_card(card, &cached_theme, &fonts, &mut pixmap);
+                                    hud.repaint(&pixmap);
+                                    hud.show();
+                                    qr_card_dirty = false;
+                                } else if let Some(ref tracker) = progress_tracker {
+                                    render_progress(tracker, &cached_theme, &fonts, hud.dpi_scale(), &mut pixmap);
+                                    hud.repaint(&pixmap);
+                                    hud.show();
+                                }
                             }
                         }
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     file_picker_rx = None;
+                    pending_search_target_device = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -2447,7 +2787,6 @@ fn main() {
                     &mut qr_card_state,
                     &mut share_server,
                     &mut receive_server,
-                    &mut pinggy_tunnel,
                     &mut cloudflare_tunnel,
                     &mut hud,
                     &mut current_files,
@@ -2518,7 +2857,6 @@ fn main() {
                     &mut qr_card_state,
                     &mut share_server,
                     &mut receive_server,
-                    &mut pinggy_tunnel,
                     &mut cloudflare_tunnel,
                     &mut hud,
                     &mut current_files,
@@ -2555,6 +2893,9 @@ fn main() {
                 hud.repaint(&pixmap);
             }
         }
+
+        // Clean up expired on-demand local APK portal if idle
+        fileuc_daemon::apk_server::cleanup_if_expired(&apk_server);
 
         let is_active = donut_state.is_some()
             || progress_tracker.is_some()
@@ -2600,6 +2941,8 @@ fn main() {
         }
     }
 
+    fileuc_daemon::apk_server::shutdown_and_clear(&apk_server);
+    drop(tray);
     settings_controller.quit();
     drop(hud);
 
@@ -2682,6 +3025,7 @@ fn dispatch_action(
     bulk_rename_card_dirty: &mut bool,
     qr_card_state: &mut Option<QrCardState>,
     share_server: &mut Option<ShareServerHandle>,
+    sync_server: Option<&Arc<SyncServerHandle>>,
     progress_tracker: &mut Option<ProgressTracker>,
     conversion_in_flight: &mut Option<(JoinHandle<ConversionResult>, Arc<AtomicU32>, Arc<AtomicBool>)>,
     shared_conversion_state: &Arc<fileuc_daemon::conversion_state::SharedConversionWriter>,
@@ -2722,6 +3066,7 @@ fn dispatch_action(
         bulk_rename_card_dirty,
         qr_card_state,
         share_server,
+        sync_server,
         progress_tracker,
         conversion_in_flight,
         shared_conversion_state,
@@ -2746,6 +3091,7 @@ fn execute_conversion_action(
     bulk_rename_card_dirty: &mut bool,
     qr_card_state: &mut Option<QrCardState>,
     share_server: &mut Option<ShareServerHandle>,
+    sync_server: Option<&Arc<SyncServerHandle>>,
     progress_tracker: &mut Option<ProgressTracker>,
     conversion_in_flight: &mut Option<(JoinHandle<ConversionResult>, Arc<AtomicU32>, Arc<AtomicBool>)>,
     shared_conversion_state: &Arc<fileuc_daemon::conversion_state::SharedConversionWriter>,
@@ -2857,6 +3203,7 @@ fn execute_conversion_action(
             )
             .map(|mut state| {
                 state.is_cloudflared_installed = fileuc_daemon::cloudflared::is_cloudflared_installed();
+                state.set_paired_buttons(build_qr_paired_buttons(&settings, sync_server));
                 (handle, state)
             })
         });
@@ -2974,7 +3321,6 @@ fn dismiss_qr_card(
     qr_card_state: &mut Option<QrCardState>,
     share_server: &mut Option<ShareServerHandle>,
     receive_server: &mut Option<ReceiveServerHandle>,
-    pinggy_tunnel: &mut Option<fileuc_daemon::pinggy::PinggyTunnel>,
     cloudflare_tunnel: &mut Option<fileuc_daemon::cloudflared::CloudflareTunnel>,
     hud: &mut HudWindow,
     files: &mut Vec<PathBuf>,
@@ -2984,15 +3330,13 @@ fn dismiss_qr_card(
     if let Some(mut c) = cloudflare_tunnel.take() {
         c.stop();
     }
-    if let Some(mut p) = pinggy_tunnel.take() {
-        p.stop();
-    }
     if let Some(mut s) = share_server.take() {
         s.stop();
     }
     if let Some(mut r) = receive_server.take() {
         r.stop();
     }
+    fileuc_daemon::clipboard::cleanup_clipboard_temp_files();
     *qr_card_state = None;
     hud.hide();
     files.clear();
@@ -3110,7 +3454,6 @@ fn launch_receive_qr_card(
     qr_card_state: &mut Option<QrCardState>,
     share_server: &mut Option<ShareServerHandle>,
     receive_server: &mut Option<ReceiveServerHandle>,
-    pinggy_tunnel: &mut Option<fileuc_daemon::pinggy::PinggyTunnel>,
     cloudflare_tunnel: &mut Option<fileuc_daemon::cloudflared::CloudflareTunnel>,
     current_files: &mut Vec<PathBuf>,
     current_actions: &mut Vec<ConversionAction>,
@@ -3121,7 +3464,6 @@ fn launch_receive_qr_card(
             qr_card_state,
             share_server,
             receive_server,
-            pinggy_tunnel,
             cloudflare_tunnel,
             hud,
             current_files,
@@ -3168,6 +3510,8 @@ fn launch_receive_qr_card(
         Err(err) => {
             let mut tracker = ProgressTracker::new();
             tracker.mark_failure(err);
+            render_progress(&tracker, cached_theme, fonts, dpi_scale, pixmap);
+            hud.repaint(pixmap);
             *progress_tracker = Some(tracker);
             let half = (44.0 * dpi_scale) as i32;
             set_mouse_capture_rect(Some((
@@ -3205,4 +3549,275 @@ fn dismiss_search_hud(
     files.clear();
     actions.clear();
     fileuc_daemon::clipboard::cleanup_clipboard_temp_files();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dismiss_all_cards(
+    donut_state: &mut Option<DonutState>,
+    quick_qr_card_state: &mut Option<QuickQrCardState>,
+    search_hud_state: &mut Option<SearchHudState>,
+    password_card_state: &mut Option<PasswordCardState>,
+    reduce_size_card_state: &mut Option<ReduceSizeCardState>,
+    bulk_rename_card_state: &mut Option<BulkRenameCardState>,
+    alert_card_state: &mut Option<AlertCardState>,
+    qr_card_state: &mut Option<QrCardState>,
+    share_server: &mut Option<ShareServerHandle>,
+    receive_server: &mut Option<ReceiveServerHandle>,
+    cloudflare_tunnel: &mut Option<fileuc_daemon::cloudflared::CloudflareTunnel>,
+    hud: &mut HudWindow,
+    files: &mut Vec<PathBuf>,
+    actions: &mut Vec<ConversionAction>,
+) {
+    *donut_state = None;
+    if quick_qr_card_state.is_some() {
+        dismiss_quick_qr_card(quick_qr_card_state, hud);
+    }
+    if search_hud_state.is_some() {
+        dismiss_search_hud(search_hud_state, hud, files, actions);
+    }
+    if password_card_state.is_some() {
+        dismiss_password_card(password_card_state, hud, files, actions);
+    }
+    if reduce_size_card_state.is_some() {
+        dismiss_reduce_size_card(reduce_size_card_state, hud, files, actions);
+    }
+    if bulk_rename_card_state.is_some() {
+        dismiss_bulk_rename_card(bulk_rename_card_state, hud, files, actions);
+    }
+    if alert_card_state.is_some() {
+        dismiss_alert_card(alert_card_state, hud, files, actions);
+    }
+    if qr_card_state.is_some() {
+        dismiss_qr_card(
+            qr_card_state,
+            share_server,
+            receive_server,
+            cloudflare_tunnel,
+            hud,
+            files,
+            actions,
+        );
+    }
+    hud.hide();
+    files.clear();
+    actions.clear();
+}
+
+fn build_qr_paired_buttons(
+    settings: &fileuc_settings::store::AppSettings,
+    sync_server: Option<&Arc<SyncServerHandle>>,
+) -> Vec<QrPairedDeviceBtn> {
+    settings
+        .paired_devices
+        .iter()
+        .take(2)
+        .map(|d| QrPairedDeviceBtn {
+            device_id: d.device_id.clone(),
+            device_name: d.device_name.clone(),
+            is_online: sync_server
+                .map_or(false, |s| s.is_device_online(&d.device_id)),
+        })
+        .collect()
+}
+
+fn build_search_paired_chips(
+    settings: &fileuc_settings::store::AppSettings,
+    sync_server: Option<&Arc<SyncServerHandle>>,
+) -> Vec<PairedDeviceChip> {
+    settings
+        .paired_devices
+        .iter()
+        .take(2)
+        .map(|d| PairedDeviceChip {
+            device_id: d.device_id.clone(),
+            device_name: d.device_name.clone(),
+            is_online: sync_server
+                .map_or(false, |s| s.is_device_online(&d.device_id)),
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_files_to_paired_device(
+    device_id: &str,
+    files: Vec<PathBuf>,
+    settings: Arc<fileuc_settings::store::AppSettings>,
+    hud: &mut HudWindow,
+    hud_center: (i32, i32),
+    pixmap: &mut tiny_skia::Pixmap,
+    cached_theme: &Theme,
+    fonts: &FontContext,
+    alert_card_state: &mut Option<AlertCardState>,
+    alert_card_dirty: &mut bool,
+    password_card_state: &mut Option<PasswordCardState>,
+    password_card_dirty: &mut bool,
+    reduce_size_card_state: &mut Option<ReduceSizeCardState>,
+    reduce_size_card_dirty: &mut bool,
+    bulk_rename_card_state: &mut Option<BulkRenameCardState>,
+    bulk_rename_card_dirty: &mut bool,
+    qr_card_state: &mut Option<QrCardState>,
+    share_server: &mut Option<ShareServerHandle>,
+    receive_server: &Option<ReceiveServerHandle>,
+    cloudflare_tunnel: &mut Option<fileuc_daemon::cloudflared::CloudflareTunnel>,
+    sync_server: Option<&Arc<SyncServerHandle>>,
+    current_files: &mut Vec<PathBuf>,
+    current_actions: &mut Vec<ConversionAction>,
+    active_share_text: &mut Option<(String, bool)>,
+    progress_tracker: &mut Option<ProgressTracker>,
+    conversion_in_flight: &mut Option<(JoinHandle<ConversionResult>, Arc<AtomicU32>, Arc<AtomicBool>)>,
+    shared_conversion_state: &Arc<fileuc_daemon::conversion_state::SharedConversionWriter>,
+    active_conversion_summary: &mut String,
+    active_conversion_action: &mut String,
+) {
+    let is_still_paired = settings.paired_devices.iter().any(|d| d.device_id == device_id);
+    let is_online = is_still_paired
+        && sync_server.map_or(false, |s| s.is_device_online(device_id));
+    let pushed = is_online
+        && !files.is_empty()
+        && sync_server
+            .and_then(|s| s.push_files_to_device(device_id, &files).ok())
+            .unwrap_or(false);
+
+    if pushed {
+        current_files.clear();
+        current_actions.clear();
+        *active_share_text = None;
+        fileuc_daemon::clipboard::cleanup_clipboard_temp_files();
+        let mut tracker = ProgressTracker::new();
+        tracker.mark_success();
+        *progress_tracker = Some(tracker);
+        let half = (44.0 * hud.dpi_scale()) as i32;
+        set_mouse_capture_rect(Some((
+            hud_center.0 - half,
+            hud_center.1 - half,
+            hud_center.0 + half,
+            hud_center.1 + half,
+        )));
+        hud.show();
+        return;
+    }
+
+    if hud.size() != pixmap.width() {
+        *pixmap = tiny_skia::Pixmap::new(hud.size(), hud.size()).unwrap();
+    }
+    *active_share_text = None;
+    *current_files = files.clone();
+    execute_conversion_action(
+        ConversionAction::Share,
+        files,
+        settings,
+        hud.dpi_scale(),
+        hud_center,
+        alert_card_state,
+        alert_card_dirty,
+        password_card_state,
+        password_card_dirty,
+        reduce_size_card_state,
+        reduce_size_card_dirty,
+        bulk_rename_card_state,
+        bulk_rename_card_dirty,
+        qr_card_state,
+        share_server,
+        sync_server,
+        progress_tracker,
+        conversion_in_flight,
+        shared_conversion_state,
+        active_conversion_summary,
+        active_conversion_action,
+    );
+    if let Some(ref mut card) = qr_card_state {
+        if card.is_cloudflared_installed {
+            card.switch_tab(QrShareTab::Internet);
+            if card.internet_url.is_none() {
+                start_tunnel_for_endpoint(share_server, receive_server, card, cloudflare_tunnel);
+            }
+        }
+        render_qr_card(card, cached_theme, fonts, pixmap);
+        hud.repaint(pixmap);
+        hud.show();
+    } else if progress_tracker.is_some() {
+        hud.show();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_text_share_qr_card(
+    text: &str,
+    is_link: bool,
+    start_in_internet_tab: bool,
+    settings: &fileuc_settings::store::AppSettings,
+    sync_server: Option<&Arc<SyncServerHandle>>,
+    hud: &mut HudWindow,
+    hud_center: (i32, i32),
+    pixmap: &mut tiny_skia::Pixmap,
+    cached_theme: &Theme,
+    fonts: &FontContext,
+    qr_card_state: &mut Option<QrCardState>,
+    share_server: &mut Option<ShareServerHandle>,
+    cloudflare_tunnel: &mut Option<fileuc_daemon::cloudflared::CloudflareTunnel>,
+    current_files: &mut Vec<PathBuf>,
+    current_actions: &mut Vec<ConversionAction>,
+    active_share_text: &mut Option<(String, bool)>,
+    progress_tracker: &mut Option<ProgressTracker>,
+) -> bool {
+    current_files.clear();
+    current_actions.clear();
+    fileuc_daemon::clipboard::cleanup_clipboard_temp_files();
+    if hud.size() != pixmap.width() {
+        *pixmap = tiny_skia::Pixmap::new(hud.size(), hud.size()).unwrap();
+    }
+    let dpi_scale = hud.dpi_scale();
+    match start_text_share_server(text, is_link).and_then(|handle| {
+        QrCardState::new_with_mode(
+            &handle.url,
+            &handle.file_name,
+            &format_file_size(handle.file_size),
+            QrCardMode::SendText,
+            dpi_scale,
+        )
+        .map(|mut state| {
+            state.is_cloudflared_installed =
+                fileuc_daemon::cloudflared::is_cloudflared_installed();
+            state.set_paired_buttons(build_qr_paired_buttons(settings, sync_server));
+            (handle, state)
+        })
+    }) {
+        Ok((handle, mut state)) => {
+            *share_server = Some(handle);
+            if start_in_internet_tab && state.is_cloudflared_installed {
+                state.switch_tab(QrShareTab::Internet);
+                if state.internet_url.is_none() {
+                    start_tunnel_for_endpoint(share_server, &None, &mut state, cloudflare_tunnel);
+                }
+            }
+            let (l, t, w, h) = state.card_bounds(hud_center.0 as f32, hud_center.1 as f32);
+            set_mouse_capture_rect(Some((
+                l as i32,
+                t as i32,
+                (l + w) as i32,
+                (t + h) as i32,
+            )));
+            set_key_capture(false);
+            render_qr_card(&state, cached_theme, fonts, pixmap);
+            hud.repaint(pixmap);
+            hud.show();
+            *qr_card_state = Some(state);
+            *active_share_text = Some((text.to_string(), is_link));
+            true
+        }
+        Err(err) => {
+            let mut tracker = ProgressTracker::new();
+            tracker.mark_failure(err);
+            *progress_tracker = Some(tracker);
+            let half = (44.0 * dpi_scale) as i32;
+            set_mouse_capture_rect(Some((
+                hud_center.0 - half,
+                hud_center.1 - half,
+                hud_center.0 + half,
+                hud_center.1 + half,
+            )));
+            hud.show();
+            false
+        }
+    }
 }

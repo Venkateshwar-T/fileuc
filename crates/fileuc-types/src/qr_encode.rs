@@ -21,4 +21,17 @@ impl QrCode {
         }
         Ok(Self { size, modules })
     }
+
+    /// Encodes all dark modules into a compact single-path SVG `d` string (`viewBox 0 0 size size`).
+    pub fn to_svg_path(&self) -> String {
+        let mut d = String::new();
+        for (y, row) in self.modules.iter().enumerate() {
+            for (x, &dark) in row.iter().enumerate() {
+                if dark {
+                    d.push_str(&format!("M{x},{y}h1v1h-1z"));
+                }
+            }
+        }
+        d
+    }
 }

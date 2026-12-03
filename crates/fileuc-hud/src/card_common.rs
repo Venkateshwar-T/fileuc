@@ -9,9 +9,105 @@
 
 use crate::font::FontContext;
 use crate::theme::Theme;
+use std::sync::Mutex;
 use tiny_skia::{
-    Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform,
+    Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
 };
+
+/// Cached rasterized QR code pixmap keyed by module matrix, target pixel size, and ink RGBA.
+pub struct QrPixmapCache {
+    size_px: u32,
+    ink_rgba: [u8; 4],
+    matrix: Vec<Vec<bool>>,
+    rendered: Pixmap,
+}
+
+/// Renders a QR boolean matrix into `pixmap` using a cached sub-pixmap so static/hover frames
+/// skip rebuilding ~1000 path rectangles.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_qr_matrix(
+    pixmap: &mut Pixmap,
+    cache: &Mutex<Option<QrPixmapCache>>,
+    matrix: &[Vec<bool>],
+    pad_left: f32,
+    pad_top: f32,
+    pad_size: f32,
+    ink_rgba: [u8; 4],
+) {
+    let n = matrix.len();
+    let size_px = pad_size.round() as i32;
+    if n == 0 || size_px <= 0 {
+        return;
+    }
+    let size_u32 = size_px as u32;
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_rebuild = match guard.as_ref() {
+        Some(entry) => {
+            entry.size_px != size_u32
+                || entry.ink_rgba != ink_rgba
+                || entry.matrix.as_slice() != matrix
+        }
+        None => true,
+    };
+
+    if needs_rebuild {
+        if let Some(mut qr_pix) = Pixmap::new(size_u32, size_u32) {
+            let quiet_modules = 4.0;
+            let total_modules = (n as f32) + quiet_modules * 2.0;
+            let module_size = (size_u32 as f32) / total_modules;
+            let pad_margin = quiet_modules * module_size;
+
+            let mut qr_pb = PathBuilder::new();
+            for (r, row) in matrix.iter().enumerate() {
+                for (c, &dark) in row.iter().enumerate() {
+                    if dark {
+                        let mx = pad_margin + (c as f32) * module_size;
+                        let my = pad_margin + (r as f32) * module_size;
+                        if let Some(rect) =
+                            Rect::from_xywh(mx, my, module_size + 0.1, module_size + 0.1)
+                        {
+                            qr_pb.push_rect(rect);
+                        }
+                    }
+                }
+            }
+
+            if let Some(qr_path) = qr_pb.finish() {
+                let mut qr_paint = Paint::default();
+                qr_paint.set_color_rgba8(ink_rgba[0], ink_rgba[1], ink_rgba[2], ink_rgba[3]);
+                qr_paint.anti_alias = true;
+                qr_pix.fill_path(
+                    &qr_path,
+                    &qr_paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+
+            *guard = Some(QrPixmapCache {
+                size_px: size_u32,
+                ink_rgba,
+                matrix: matrix.to_vec(),
+                rendered: qr_pix,
+            });
+        } else {
+            return;
+        }
+    }
+
+    if let Some(ref entry) = *guard {
+        pixmap.draw_pixmap(
+            0,
+            0,
+            entry.rendered.as_ref(),
+            &PixmapPaint::default(),
+            Transform::from_translate(pad_left, pad_top),
+            None,
+        );
+    }
+}
 
 /// Appends a geometrically perfect rounded rectangle with circular arc corners of radius `r` to `pb`.
 /// Uses cubic Bezier curves with the exact circular constant k = r * 0.55228475 (error < 0.03%),

@@ -23,6 +23,34 @@ export interface UpdateCheckResponse {
   message: string | null;
 }
 
+export interface PairedDeviceRecord {
+  device_id: string;
+  device_name: string;
+  token_hash_hex: string;
+  paired_at_unix: number;
+}
+
+export interface MobilePairingUiState {
+  active: boolean;
+  qr_json: string;
+  qr_svg_path: string;
+  qr_size: number;
+  pc_name: string;
+  expires_in_secs: number;
+  expires_at_unix?: number;
+}
+
+export interface MobileDownloadUiState {
+  active: boolean;
+  available: boolean;
+  url: string;
+  qr_svg_path: string;
+  qr_size: number;
+  apk_size_bytes: number;
+  version: string;
+  expires_at_unix?: number;
+}
+
 export interface AppSettings {
   trigger_modifier: string;
   qr_shortcut: string;
@@ -39,6 +67,9 @@ export interface AppSettings {
   output_mode: string;
   pending_update?: PendingUpdate | null;
   detailed_progress?: boolean;
+  sync_device_id?: string;
+  paired_devices?: PairedDeviceRecord[];
+  mobile_sync_port?: number | null;
 }
 
 export interface PluginState {
@@ -46,6 +77,7 @@ export interface PluginState {
   downloading: boolean;
   progress: number;
   statusText: string;
+  errorText: string | null;
 }
 
 export function createSettingsStore() {
@@ -54,6 +86,8 @@ export function createSettingsStore() {
     typeof document !== 'undefined' ? document.documentElement.classList.contains('dark') : false,
   );
   let listenersInitialized = false;
+
+  let settingsError = $state<string | null>(null);
 
   let settings = $state<AppSettings>({
     trigger_modifier: 'Ctrl',
@@ -67,9 +101,12 @@ export function createSettingsStore() {
     auto_start: true,
     show_tray_icon: true,
     service_enabled: true,
-    hud_style: 'donut',
-    output_mode: 'ask',
+    hud_style: 'Donut',
+    output_mode: 'NextToOriginal',
     detailed_progress: false,
+    sync_device_id: '',
+    paired_devices: [],
+    mobile_sync_port: null,
   });
 
   async function pickReceiveFolder(): Promise<string | null> {
@@ -85,11 +122,79 @@ export function createSettingsStore() {
     }
   }
 
+  async function startMobilePairing(): Promise<void> {
+    await invoke('start_mobile_pairing');
+  }
+
+  async function stopMobilePairing(): Promise<void> {
+    await invoke('stop_mobile_pairing');
+  }
+
+  async function getMobilePairingState(): Promise<MobilePairingUiState | null> {
+    try {
+      return await invoke<MobilePairingUiState>('get_mobile_pairing_state');
+    } catch {
+      return null;
+    }
+  }
+
+  async function getMobilePresence(): Promise<string[]> {
+    try {
+      return await invoke<string[]>('get_mobile_presence');
+    } catch {
+      return [];
+    }
+  }
+
+  async function unpairMobileDevice(deviceId: string): Promise<void> {
+    await invoke('unpair_mobile_device', { deviceId });
+    settings.paired_devices = (settings.paired_devices ?? []).filter((d) => d.device_id !== deviceId);
+  }
+
+  async function renameMobileDevice(deviceId: string, newName: string): Promise<void> {
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    await invoke('rename_mobile_device', { deviceId, newName: trimmed });
+    settings.paired_devices = (settings.paired_devices ?? []).map((d) =>
+      d.device_id === deviceId ? { ...d, device_name: trimmed } : d
+    );
+  }
+
+  async function refreshPairedDevices(): Promise<void> {
+    try {
+      const list = await invoke<PairedDeviceRecord[]>('get_paired_devices');
+      settings.paired_devices = list;
+    } catch {
+      // Ignore transient read failures
+    }
+  }
+
+  async function startMobileDownloadServer(): Promise<void> {
+    await invoke('start_mobile_download_server');
+  }
+
+  async function stopMobileDownloadServer(): Promise<void> {
+    try {
+      await invoke('stop_mobile_download_server');
+    } catch {
+      // Ignore shutdown IPC failures
+    }
+  }
+
+  async function getMobileDownloadState(): Promise<MobileDownloadUiState | null> {
+    try {
+      return await invoke<MobileDownloadUiState>('get_mobile_download_state');
+    } catch {
+      return null;
+    }
+  }
+
   let ffmpeg = $state<PluginState>({
     installed: false,
     downloading: false,
     progress: 0,
     statusText: '',
+    errorText: null,
   });
 
   let docx = $state<PluginState>({
@@ -97,12 +202,13 @@ export function createSettingsStore() {
     downloading: false,
     progress: 0,
     statusText: '',
+    errorText: null,
   });
 
   let uninstalledCount = $derived((ffmpeg.installed ? 0 : 1) + (docx.installed ? 0 : 1));
 
   const BLOCKING_CACHE_KEY = 'fileuc_blocking_update';
-  let currentAppVersion = $state<string>('0.1.9');
+  let currentAppVersion = $state<string>('0.2.0');
 
   function readCachedBlockingUpdate(): PendingUpdate | null {
     try {
@@ -302,21 +408,31 @@ export function createSettingsStore() {
     }
   }
 
-  async function saveSettings() {
+  async function saveSettings(): Promise<boolean> {
+    settingsError = null;
     try {
       const payload = $state.snapshot(settings);
       await invoke('save_settings', { newSettings: payload });
+      return true;
     } catch (e) {
+      settingsError = typeof e === 'string' ? e : String(e);
       console.warn('save_settings failed:', e);
+      return false;
     }
   }
 
-  async function toggleService(enabled: boolean) {
+  async function toggleService(enabled: boolean): Promise<boolean> {
+    const previous = settings.service_enabled;
+    settingsError = null;
     settings.service_enabled = enabled;
     try {
       await invoke('toggle_service', { enabled });
+      return true;
     } catch (e) {
+      settings.service_enabled = previous;
+      settingsError = typeof e === 'string' ? e : String(e);
       console.warn('toggle_service failed:', e);
+      return false;
     }
   }
 
@@ -335,17 +451,20 @@ export function createSettingsStore() {
     target.downloading = true;
     target.progress = 0;
     target.statusText = 'Starting...';
+    target.errorText = null;
 
     try {
       await invoke('install_plugin', { name });
     } catch (e) {
       target.downloading = false;
-      target.statusText = String(e);
+      target.errorText = typeof e === 'string' ? e : String(e);
+      target.statusText = '';
     }
   }
 
   async function uninstallPlugin(name: 'ffmpeg' | 'docx') {
     const target = name === 'ffmpeg' ? ffmpeg : docx;
+    target.errorText = null;
     try {
       await invoke('uninstall_plugin', { name });
       target.installed = false;
@@ -353,6 +472,7 @@ export function createSettingsStore() {
       target.progress = 0;
       target.statusText = '';
     } catch (e) {
+      target.errorText = typeof e === 'string' ? e : String(e);
       console.warn('uninstall failed:', e);
     }
   }
@@ -374,12 +494,19 @@ export function createSettingsStore() {
           if (!payload.error) {
             target.installed = true;
             target.progress = 1.0;
+            target.errorText = null;
+          } else {
+            target.errorText = payload.error;
           }
         }
       });
 
       await listen<{ enabled: boolean }>('service-toggled', (event) => {
         settings.service_enabled = event.payload.enabled;
+      });
+
+      await listen<{ paired_devices: PairedDeviceRecord[] }>('paired-devices-changed', (event) => {
+        settings.paired_devices = event.payload.paired_devices ?? [];
       });
 
       await listen<{ progress: number; text: string; done: boolean; error?: string }>('update-progress', (event) => {
@@ -403,6 +530,7 @@ export function createSettingsStore() {
     set activeTab(val: Tab) { activeTab = val; },
     get isDarkMode() { return isDarkMode; },
     get settings() { return settings; },
+    get settingsError() { return settingsError; },
     get ffmpeg() { return ffmpeg; },
     get docx() { return docx; },
     get uninstalledCount() { return uninstalledCount; },
@@ -430,6 +558,16 @@ export function createSettingsStore() {
     openReleaseUrl,
     startUpdate,
     pickReceiveFolder,
+    startMobilePairing,
+    stopMobilePairing,
+    getMobilePairingState,
+    getMobilePresence,
+    unpairMobileDevice,
+    renameMobileDevice,
+    refreshPairedDevices,
+    startMobileDownloadServer,
+    stopMobileDownloadServer,
+    getMobileDownloadState,
   };
 }
 

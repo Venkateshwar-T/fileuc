@@ -428,7 +428,6 @@ pub fn match_actions(query: &str, supported: &[ConversionAction]) -> Vec<Convers
 /// Computes chip widths and wraps into centered rows strictly within `bar_w`.
 pub fn compute_chip_layout(
     actions: &[ConversionAction],
-    is_clipboard_link: bool,
     bar_left: f32,
     bar_y: f32,
     bar_w: f32,
@@ -437,7 +436,24 @@ pub fn compute_chip_layout(
     flip_above: bool,
     fonts: &FontContext,
 ) -> Vec<(f32, f32, f32, f32)> {
-    if actions.is_empty() {
+    let specs: Vec<(String, f32)> = actions
+        .iter()
+        .map(|a| (a.label().to_string(), 0.0))
+        .collect();
+    compute_chip_rects_for_labels(&specs, bar_left, bar_y, bar_w, bar_h, dpi_scale, flip_above, fonts)
+}
+
+fn compute_chip_rects_for_labels(
+    specs: &[(String, f32)],
+    bar_left: f32,
+    bar_y: f32,
+    bar_w: f32,
+    bar_h: f32,
+    dpi_scale: f32,
+    flip_above: bool,
+    fonts: &FontContext,
+) -> Vec<(f32, f32, f32, f32)> {
+    if specs.is_empty() {
         return Vec::new();
     }
 
@@ -448,17 +464,13 @@ pub fn compute_chip_layout(
     let bar_chip_gap = BAR_CHIP_GAP_DIP * dpi_scale;
     let font_size = 16.5 * dpi_scale;
 
-    // 1. Measure width of each chip
-    let _ = is_clipboard_link;
-    let mut chip_widths = Vec::with_capacity(actions.len());
-    for action in actions {
-        let label = action.label();
+    let mut chip_widths = Vec::with_capacity(specs.len());
+    for (label, extra_w) in specs {
         let text_w = fonts.measure_text(label, font_size, true);
-        let chip_w = (text_w + pad_x * 2.0).ceil();
+        let chip_w = (text_w + extra_w * dpi_scale + pad_x * 2.0).ceil();
         chip_widths.push(chip_w);
     }
 
-    // 2. Pack chips into rows strictly constrained to bar_w
     let mut rows: Vec<Vec<(usize, f32)>> = Vec::new();
     let mut current_row: Vec<(usize, f32)> = Vec::new();
     let mut current_row_w = 0.0f32;
@@ -485,22 +497,16 @@ pub fn compute_chip_layout(
 
     let total_rows = rows.len() as f32;
     let total_chips_height = total_rows * chip_h + (total_rows - 1.0).max(0.0) * gap_y;
-
-    // 3. Compute (x, y, w, h) for each chip
-    let mut rects = vec![(0.0f32, 0.0f32, 0.0f32, 0.0f32); actions.len()];
+    let mut rects = vec![(0.0f32, 0.0f32, 0.0f32, 0.0f32); specs.len()];
 
     for (row_idx, row) in rows.iter().enumerate() {
         let row_total_w: f32 = row.iter().map(|(_, w)| *w).sum::<f32>()
             + (row.len() as f32 - 1.0).max(0.0) * gap_x;
-
-        // Center row within search bar width
         let row_start_x = bar_left + ((bar_w - row_total_w) / 2.0).max(0.0);
 
         let row_y = if flip_above {
-            // Chips render above search bar
             bar_y - bar_chip_gap - total_chips_height + (row_idx as f32) * (chip_h + gap_y)
         } else {
-            // Chips render below search bar
             bar_y + bar_h + bar_chip_gap + (row_idx as f32) * (chip_h + gap_y)
         };
 
@@ -512,6 +518,63 @@ pub fn compute_chip_layout(
     }
 
     rects
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedDeviceChip {
+    pub device_id: String,
+    pub device_name: String,
+    pub is_online: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchChipAction {
+    Conversion(ConversionAction),
+    SendToPairedDevice(PairedDeviceChip),
+}
+
+fn format_paired_chip_label(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.chars().count() <= 16 {
+        format!("Send to {trimmed}")
+    } else {
+        let short: String = trimmed.chars().take(13).collect();
+        format!("Send to {short}...")
+    }
+}
+
+fn score_paired_chip(query: &str, dev: &PairedDeviceChip) -> i32 {
+    let trimmed = query.trim().to_lowercase();
+    if trimmed.is_empty() {
+        return 1;
+    }
+    let name_lower = dev.device_name.to_lowercase();
+    let label_lower = format!("send to {name_lower}");
+    if label_lower == trimmed || name_lower == trimmed {
+        return 100;
+    }
+    if name_lower.starts_with(&trimmed) || label_lower.starts_with(&trimmed) {
+        return 94;
+    }
+    let keywords = ["send", "phone", "mobile", "push", "beam", "device"];
+    if keywords.iter().any(|&k| k == trimmed) {
+        return 89;
+    }
+    if keywords.iter().any(|&k| k.starts_with(&trimmed) || trimmed.contains(k))
+        || name_lower.contains(&trimmed)
+    {
+        return 76;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut best = 0;
+    for tok in tokens {
+        if tok.len() >= 3 && (name_lower.contains(tok) || levenshtein_dist(tok, &name_lower) <= 1) {
+            best = best.max(82);
+        } else if keywords.iter().any(|&k| k.starts_with(tok) || (tok.len() >= 3 && levenshtein_dist(tok, k) <= 1)) {
+            best = best.max(72);
+        }
+    }
+    best
 }
 
 /// Preview payload for items triggered directly from the Windows clipboard.
@@ -542,6 +605,8 @@ pub struct SearchHudState {
     pub input_text: String,
     pub supported_actions: Vec<ConversionAction>,
     pub matched_actions: Vec<ConversionAction>,
+    pub paired_devices: Vec<PairedDeviceChip>,
+    pub matched_chips: Vec<SearchChipAction>,
     pub placeholders: Vec<&'static str>,
     pub chip_rects: Vec<(f32, f32, f32, f32)>,
     pub selected_chip_idx: usize,
@@ -556,7 +621,6 @@ pub struct SearchHudState {
     pub clipboard_subtitle: Option<String>,
     pub clipboard_preview: Option<ClipboardPreview>,
     pub clipboard_image_pixmap: Option<Pixmap>,
-    pub is_clipboard_link: bool,
     pub file_extension: String,
 }
 
@@ -590,10 +654,18 @@ impl SearchHudState {
 
         let dpi = if dpi_scale <= 0.0 { 1.0 } else { dpi_scale };
 
+        let matched_chips: Vec<SearchChipAction> = matched
+            .iter()
+            .copied()
+            .map(SearchChipAction::Conversion)
+            .collect();
+
         let mut state = Self {
             input_text: String::new(),
             supported_actions: expanded,
             matched_actions: matched,
+            paired_devices: Vec::new(),
+            matched_chips,
             placeholders,
             chip_rects: Vec::new(),
             selected_chip_idx: 0,
@@ -608,12 +680,28 @@ impl SearchHudState {
             clipboard_subtitle: None,
             clipboard_preview: None,
             clipboard_image_pixmap: None,
-            is_clipboard_link: false,
             file_extension: ext,
         };
 
         state.update_layout(fonts);
         state
+    }
+
+    pub fn set_paired_devices(&mut self, devices: &[PairedDeviceChip], fonts: &FontContext) {
+        self.paired_devices = devices.iter().take(2).cloned().collect();
+        self.update_matches(fonts);
+    }
+
+    pub fn selected_chip_action(&self) -> Option<SearchChipAction> {
+        if self.selected_chip_idx < self.matched_chips.len() {
+            Some(self.matched_chips[self.selected_chip_idx].clone())
+        } else {
+            self.matched_chips.first().cloned()
+        }
+    }
+
+    pub fn chip_action_at(&self, idx: usize) -> Option<SearchChipAction> {
+        self.matched_chips.get(idx).cloned()
     }
 
     /// Sets clipboard preview and preloads cached image thumbnail if applicable.
@@ -677,10 +765,43 @@ impl SearchHudState {
     pub fn update_matches(&mut self, fonts: &FontContext) {
         if self.input_text.trim().is_empty() {
             self.matched_actions = self.supported_actions.iter().take(MAX_CHIPS).copied().collect();
+            let mut chips: Vec<SearchChipAction> = self
+                .matched_actions
+                .iter()
+                .copied()
+                .map(SearchChipAction::Conversion)
+                .collect();
+            for dev in &self.paired_devices {
+                chips.push(SearchChipAction::SendToPairedDevice(dev.clone()));
+            }
+            self.matched_chips = chips;
         } else {
             self.matched_actions = match_actions(&self.input_text, &self.supported_actions);
+            let mut scored_devices: Vec<(i32, usize, SearchChipAction)> = self
+                .paired_devices
+                .iter()
+                .enumerate()
+                .filter_map(|(i, dev)| {
+                    let s = score_paired_chip(&self.input_text, dev);
+                    if s > 0 {
+                        Some((s, i, SearchChipAction::SendToPairedDevice(dev.clone())))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            scored_devices.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+            let mut chips: Vec<SearchChipAction> = scored_devices
+                .into_iter()
+                .map(|(_, _, c)| c)
+                .collect();
+            for &act in &self.matched_actions {
+                chips.push(SearchChipAction::Conversion(act));
+            }
+            self.matched_chips = chips;
         }
-        if self.selected_chip_idx >= self.matched_actions.len() {
+        if self.selected_chip_idx >= self.matched_chips.len() {
             self.selected_chip_idx = 0;
         }
         self.update_layout(fonts);
@@ -693,9 +814,19 @@ impl SearchHudState {
         let bar_left = -bar_w / 2.0;
         let bar_top = -bar_h / 2.0;
 
-        self.chip_rects = compute_chip_layout(
-            &self.matched_actions,
-            self.is_clipboard_link,
+        let specs: Vec<(String, f32)> = self
+            .matched_chips
+            .iter()
+            .map(|chip| match chip {
+                SearchChipAction::Conversion(act) => (act.label().to_string(), 0.0),
+                SearchChipAction::SendToPairedDevice(dev) => {
+                    (format_paired_chip_label(&dev.device_name), 12.0)
+                }
+            })
+            .collect();
+
+        self.chip_rects = compute_chip_rects_for_labels(
+            &specs,
             bar_left,
             bar_top,
             bar_w,
@@ -737,9 +868,9 @@ impl SearchHudState {
     }
 
     pub fn select_prev_chip(&mut self) {
-        if !self.matched_actions.is_empty() {
+        if !self.matched_chips.is_empty() {
             if self.selected_chip_idx == 0 {
-                self.selected_chip_idx = self.matched_actions.len() - 1;
+                self.selected_chip_idx = self.matched_chips.len() - 1;
             } else {
                 self.selected_chip_idx -= 1;
             }
@@ -747,21 +878,15 @@ impl SearchHudState {
     }
 
     pub fn select_next_chip(&mut self) {
-        if !self.matched_actions.is_empty() {
-            self.selected_chip_idx = (self.selected_chip_idx + 1) % self.matched_actions.len();
+        if !self.matched_chips.is_empty() {
+            self.selected_chip_idx = (self.selected_chip_idx + 1) % self.matched_chips.len();
         }
     }
 
     pub fn best_match_action(&self) -> Option<ConversionAction> {
-        let act = if self.selected_chip_idx < self.matched_actions.len() {
-            self.matched_actions[self.selected_chip_idx]
-        } else {
-            *self.matched_actions.first()?
-        };
-        if self.supported_actions.contains(&act) {
-            Some(act)
-        } else {
-            None
+        match self.selected_chip_action()? {
+            SearchChipAction::Conversion(act) if self.supported_actions.contains(&act) => Some(act),
+            _ => None,
         }
     }
 
@@ -1350,7 +1475,7 @@ pub fn render_search_hud(
     let chip_r = CHIP_CORNER_RADIUS_DIP * dpi * scale;
     let chip_font_size = 16.5 * dpi * scale;
 
-    for (idx, &action) in state.matched_actions.iter().enumerate() {
+    for (idx, chip) in state.matched_chips.iter().enumerate() {
         if idx >= state.chip_rects.len() {
             break;
         }
@@ -1397,22 +1522,59 @@ pub fn render_search_hud(
             pixmap.stroke_path(&chip_path, &border_paint, &stroke, Transform::identity(), None);
         }
 
-        // Chip text label
-        let label = action.label();
         let txt_color = if is_active {
             Color::WHITE
         } else {
             theme.text_primary
         };
 
-        fonts.draw_text_centered(
-            pixmap,
-            label,
-            chip_x + chip_w / 2.0,
-            chip_y + chip_h / 2.0,
-            chip_font_size,
-            txt_color,
-            true,
-        );
+        match chip {
+            SearchChipAction::Conversion(action) => {
+                fonts.draw_text_centered(
+                    pixmap,
+                    action.label(),
+                    chip_x + chip_w / 2.0,
+                    chip_y + chip_h / 2.0,
+                    chip_font_size,
+                    txt_color,
+                    true,
+                );
+            }
+            SearchChipAction::SendToPairedDevice(dev) => {
+                let label = format_paired_chip_label(&dev.device_name);
+                let dot_r = 3.2 * dpi * scale;
+                let dot_gap = 6.0 * dpi * scale;
+                let text_w = fonts.measure_text(&label, chip_font_size, true);
+                let content_w = dot_r * 2.0 + dot_gap + text_w;
+                let content_left = chip_x + (chip_w - content_w) / 2.0;
+                let dot_cx = content_left + dot_r;
+                let cy_chip = chip_y + chip_h / 2.0;
+
+                let mut dot_pb = PathBuilder::new();
+                dot_pb.push_circle(dot_cx, cy_chip, dot_r);
+                if let Some(dot_path) = dot_pb.finish() {
+                    let mut dot_paint = Paint::default();
+                    dot_paint.anti_alias = true;
+                    if dev.is_online {
+                        dot_paint.set_color_rgba8(34, 197, 94, 255);
+                    } else if is_active {
+                        dot_paint.set_color_rgba8(220, 220, 230, 220);
+                    } else {
+                        dot_paint.set_color_rgba8(140, 144, 155, 210);
+                    }
+                    pixmap.fill_path(&dot_path, &dot_paint, FillRule::Winding, Transform::identity(), None);
+                }
+
+                fonts.draw_text_left(
+                    pixmap,
+                    &label,
+                    dot_cx + dot_r + dot_gap,
+                    cy_chip,
+                    chip_font_size,
+                    txt_color,
+                    true,
+                );
+            }
+        }
     }
 }

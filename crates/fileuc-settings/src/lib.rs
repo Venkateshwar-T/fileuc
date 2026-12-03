@@ -5,27 +5,74 @@ pub mod store;
 pub mod updater;
 
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Mutex;
 use store::AppSettings;
 
 pub static INITIAL_TAB: AtomicI32 = AtomicI32::new(0);
+static SETTINGS_PID: Mutex<Option<u32>> = Mutex::new(None);
+
+fn requested_tab_file() -> std::path::PathBuf {
+    fileuc_types::local_state_dir().join("requested_tab.txt")
+}
+
+#[cfg(windows)]
+fn find_owned_settings_hwnd() -> Option<(windows::Win32::Foundation::HWND, u32)> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+    use windows::core::w;
+
+    let current_exe = std::env::current_exe().ok()?;
+    unsafe {
+        let hwnd = FindWindowW(None, w!("FileUC")).ok()?;
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                proc_h,
+                PROCESS_NAME_FORMAT(0),
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(proc_h);
+            if ok {
+                let win_exe = String::from_utf16_lossy(&buf[..len as usize]);
+                let cur_exe = current_exe.to_string_lossy();
+                if win_exe.eq_ignore_ascii_case(&cur_exe) {
+                    return Some((hwnd, pid));
+                }
+            }
+        }
+    }
+    None
+}
 
 #[cfg(windows)]
 pub fn activate_existing_window() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, BringWindowToTop, SW_RESTORE, SW_SHOW,
+        BringWindowToTop, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
-    use windows::core::w;
 
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(None, w!("FileUC")) {
-            if !hwnd.is_invalid() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = BringWindowToTop(hwnd);
-                let _ = SetForegroundWindow(hwnd);
-                return true;
-            }
+    if let Some((hwnd, _)) = find_owned_settings_hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
         }
+        return true;
     }
     false
 }
@@ -86,7 +133,7 @@ pub fn run_tauri(initial_tab: i32) {
 
     tauri::Builder::default()
         .setup(|app| {
-            use tauri::Manager;
+            use tauri::{Emitter, Manager};
             if let Some(window) = app.get_webview_window("main") {
                 let icon_bytes = include_bytes!("../icons/icon.png");
                 if let Ok(icon) = tauri::image::Image::from_bytes(icon_bytes) {
@@ -118,6 +165,34 @@ pub fn run_tauri(initial_tab: i32) {
                     }
                 }
             }
+
+            // Watch settings.json mtime (metadata stat only unless modified) to push Tray/Pairing updates cleanly
+            let watch_app = app.handle().clone();
+            std::thread::spawn(move || {
+                let store = store::SettingsStore::default();
+                let settings_path = store::SettingsStore::default_path();
+                let mut last_mtime = settings_path.metadata().and_then(|m| m.modified()).ok();
+                let mut last_st = store.load();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let cur_mtime = settings_path.metadata().and_then(|m| m.modified()).ok();
+                    if cur_mtime != last_mtime {
+                        last_mtime = cur_mtime;
+                        let st = store.load();
+                        if st.service_enabled != last_st.service_enabled {
+                            let _ = watch_app.emit(
+                                "service-toggled",
+                                serde_json::json!({ "enabled": st.service_enabled }),
+                            );
+                        }
+                        if st.paired_devices != last_st.paired_devices {
+                            let _ = watch_app.emit("paired-devices-changed", &st.paired_devices);
+                        }
+                        last_st = st;
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -135,6 +210,17 @@ pub fn run_tauri(initial_tab: i32) {
             commands::get_active_conversion,
             commands::cancel_active_conversion,
             commands::pick_receive_folder,
+            commands::start_mobile_pairing,
+            commands::stop_mobile_pairing,
+            commands::get_mobile_pairing_state,
+            commands::get_mobile_presence,
+            commands::unpair_mobile_device,
+            commands::rename_mobile_device,
+            commands::get_paired_devices,
+            commands::start_mobile_download_server,
+            commands::stop_mobile_download_server,
+            commands::get_mobile_download_state,
+            commands::consume_requested_tab,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -168,21 +254,61 @@ impl SettingsController {
         #[cfg(windows)]
         {
             if activate_existing_window() {
+                if tab >= 0 {
+                    let path = requested_tab_file();
+                    let _ = fileuc_types::atomic_write_file(&path, tab.to_string().as_bytes());
+                }
                 return;
             }
         }
 
+        let _ = std::fs::remove_file(requested_tab_file());
         if let Ok(exe) = std::env::current_exe() {
             let mut cmd = std::process::Command::new(exe);
             cmd.arg("--settings");
             if tab >= 0 {
                 cmd.arg("--tab").arg(tab.to_string());
             }
-            let _ = cmd.spawn();
+            if let Ok(child) = cmd.spawn() {
+                if let Ok(mut guard) = SETTINGS_PID.lock() {
+                    *guard = Some(child.id());
+                }
+            }
         }
     }
 
-    pub fn set_service_enabled(&self, _enabled: bool) {}
-    pub fn hide(&self) {}
-    pub fn quit(&self) {}
+    pub fn quit(&self) {
+        let _ = std::fs::remove_file(requested_tab_file());
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{CloseHandle, LPARAM, WAIT_OBJECT_0, WPARAM};
+            use windows::Win32::System::Threading::{
+                OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+                PROCESS_TERMINATE,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+            let found = find_owned_settings_hwnd();
+            let tracked_pid = SETTINGS_PID.lock().ok().and_then(|mut g| g.take());
+            let target_pid = found.map(|(_, p)| p).or(tracked_pid);
+
+            if let Some((hwnd, _)) = found {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+
+            if let Some(pid) = target_pid {
+                unsafe {
+                    if let Ok(proc_h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) {
+                        let wait = WaitForSingleObject(proc_h, 450);
+                        if wait != WAIT_OBJECT_0 {
+                            let _ = TerminateProcess(proc_h, 0);
+                        }
+                        let _ = CloseHandle(proc_h);
+                    }
+                }
+            }
+        }
+    }
 }

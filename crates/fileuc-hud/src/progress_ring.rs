@@ -47,10 +47,6 @@ impl ProgressTracker {
         self.is_detailed
     }
 
-    pub fn set_detailed(&mut self, detailed: bool) {
-        self.is_detailed = detailed;
-    }
-
     pub fn update(&mut self, fraction: f32) {
         let f = fraction.clamp(0.0, 1.0);
         self.target_progress = self.target_progress.max(f);

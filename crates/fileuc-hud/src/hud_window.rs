@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("FileUC_HudWindow");
 
-pub const BASE_SIDE_DIP: f32 = 480.0; // Ample canvas space for 150px outer radius donut, sub-slices fan, 380px modal cards, and outer slice badges
+pub const BASE_SIDE_DIP: f32 = 520.0; // Ample canvas space for donut, sub-slices, taller cards (e.g. 2 paired device buttons), and search chips
 
 static HUD_EVENT_TX: Mutex<Option<Sender<DropTargetEvent>>> = Mutex::new(None);
 static HUD_CURSOR_HAND: AtomicBool = AtomicBool::new(false);

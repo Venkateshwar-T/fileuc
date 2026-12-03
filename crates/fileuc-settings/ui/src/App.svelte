@@ -11,37 +11,72 @@
   import TabSettings from './tabs/TabSettings.svelte';
 
   let activeConversion = $state<ActiveConversionInfo | null>(null);
-  let pollInterval: ReturnType<typeof setInterval> | null = null;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let isDestroyed = false;
 
   let hideAppShellForBlocker = $derived(
     store.isBlockingUpdate && UPDATE_CONFIG.blockingUiStyle === 'fullpage',
   );
 
+  async function checkRequestedTab() {
+    try {
+      const reqTab = await invoke<number | null>('consume_requested_tab');
+      if (reqTab === 0) store.activeTab = 'home';
+      else if (reqTab === 1) store.activeTab = 'plugins';
+      else if (reqTab === 2) store.activeTab = 'settings';
+    } catch {}
+  }
+
+  function clearPollTimer() {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  async function pollStep() {
+    if (isDestroyed || document.hidden) return;
+    await checkRequestedTab();
+    let isActive = false;
+    try {
+      const info = await invoke<ActiveConversionInfo | null>('get_active_conversion');
+      if (info && info.is_active) {
+        activeConversion = info;
+        isActive = true;
+      } else {
+        activeConversion = null;
+      }
+    } catch {
+      activeConversion = null;
+    }
+    if (!isDestroyed && !document.hidden) {
+      pollTimer = setTimeout(pollStep, isActive ? 150 : 750);
+    }
+  }
+
+  function handleVisibilityChange() {
+    if (document.hidden) {
+      clearPollTimer();
+    } else if (!isDestroyed) {
+      clearPollTimer();
+      void pollStep();
+    }
+  }
+
   onMount(async () => {
     await store.loadSettings();
     await store.loadPluginStatus();
     await store.initListeners();
-
-    // Zero-overhead live conversion polling across Home, Plugins, and Settings tabs
-    pollInterval = setInterval(async () => {
-      try {
-        const info = await invoke<ActiveConversionInfo | null>('get_active_conversion');
-        if (info && info.is_active) {
-          activeConversion = info;
-        } else {
-          activeConversion = null;
-        }
-      } catch {
-        activeConversion = null;
-      }
-    }, 150);
+    window.addEventListener('focus', checkRequestedTab);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    void pollStep();
   });
 
   onDestroy(() => {
-    if (pollInterval) {
-      clearInterval(pollInterval);
-      pollInterval = null;
-    }
+    isDestroyed = true;
+    window.removeEventListener('focus', checkRequestedTab);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
+    clearPollTimer();
   });
 </script>
 

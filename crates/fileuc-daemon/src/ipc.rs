@@ -57,8 +57,8 @@ pub fn start_server(
                     PIPE_ACCESS_DUPLEX,
                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
                     PIPE_UNLIMITED_INSTANCES,
-                    1024,
-                    1024,
+                    16 * 1024,
+                    16 * 1024,
                     0,
                     None,
                 );
@@ -75,20 +75,37 @@ pub fn start_server(
                     Err(_) => false,
                 };
                 if is_connected {
-                    let mut buffer = [0u8; 1024];
-                    let mut bytes_read = 0u32;
-                    if ReadFile(
-                        handle,
-                        Some(&mut buffer),
-                        Some(&mut bytes_read),
-                        None,
-                    )
-                    .is_ok()
-                        && bytes_read > 0
-                    {
-                        if let Ok(msg) =
-                            serde_json::from_slice::<IpcMessage>(&buffer[..bytes_read as usize])
-                        {
+                    let mut full_msg: Vec<u8> = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let mut bytes_read = 0u32;
+                        let res = ReadFile(
+                            handle,
+                            Some(&mut chunk),
+                            Some(&mut bytes_read),
+                            None,
+                        );
+                        match res {
+                            Ok(()) => {
+                                if bytes_read > 0 {
+                                    full_msg.extend_from_slice(&chunk[..bytes_read as usize]);
+                                }
+                                break;
+                            }
+                            Err(e) if e.code() == windows::Win32::Foundation::ERROR_MORE_DATA.to_hresult() => {
+                                if bytes_read > 0 {
+                                    full_msg.extend_from_slice(&chunk[..bytes_read as usize]);
+                                }
+                                if full_msg.len() >= 64 * 1024 {
+                                    full_msg.clear();
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if !full_msg.is_empty() {
+                        if let Ok(msg) = serde_json::from_slice::<IpcMessage>(&full_msg) {
                             handler(msg);
                         }
                     }

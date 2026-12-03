@@ -14,10 +14,20 @@ use std::time::{Duration, Instant};
 const MAX_CONCURRENT_CLIENTS: usize = 4;
 const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_FILES_PER_REQUEST: usize = 100;
-const MAX_TEXT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const STREAM_BUF_SIZE: usize = 64 * 1024;
 const FREE_SPACE_SAFETY_MARGIN: u64 = 64 * 1024 * 1024;
+
+pub(crate) trait HttpByteStream: Read + Write {
+    fn set_read_timeout_secs(&self, secs: u64);
+}
+
+impl HttpByteStream for TcpStream {
+    fn set_read_timeout_secs(&self, secs: u64) {
+        let _ = self.set_read_timeout(Some(Duration::from_secs(secs)));
+    }
+}
 
 static PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -86,13 +96,15 @@ pub fn start_receive_server(save_dir: PathBuf) -> Result<ReceiveServerHandle, St
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     if active_connections.load(Ordering::Relaxed) >= MAX_CONCURRENT_CLIENTS {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                         let _ = send_http_text(
                             &mut stream,
                             "503 Service Unavailable",
                             "text/plain; charset=utf-8",
                             "Server Busy",
                         );
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                         continue;
                     }
 
@@ -160,8 +172,8 @@ pub fn start_receive_server(save_dir: PathBuf) -> Result<ReceiveServerHandle, St
     })
 }
 
-fn send_http_text(
-    stream: &mut TcpStream,
+pub(crate) fn send_http_text<S: Write>(
+    stream: &mut S,
     status: &str,
     content_type: &str,
     body: &str,
@@ -169,6 +181,7 @@ fn send_http_text(
     let header = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\
          Cache-Control: no-cache, no-store\r\n\r\n",
@@ -179,9 +192,11 @@ fn send_http_text(
     stream.flush()
 }
 
-fn read_http_head(stream: &mut TcpStream) -> Option<(String, HashMap<String, String>, Vec<u8>)> {
+pub(crate) fn read_http_head<S: HttpByteStream>(
+    stream: &mut S,
+) -> Option<(String, HashMap<String, String>, Vec<u8>)> {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    stream.set_read_timeout_secs(5);
     let mut raw = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let mut header_end = None;
@@ -206,7 +221,7 @@ fn read_http_head(stream: &mut TcpStream) -> Option<(String, HashMap<String, Str
             Err(_) => return None,
         }
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    stream.set_read_timeout_secs(30);
 
     let (end_pos, sep_len) = header_end?;
     let head_str = std::str::from_utf8(&raw[..end_pos]).ok()?;
@@ -249,7 +264,7 @@ fn handle_client(
     if clean_path == "/favicon.ico" {
         let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
         let _ = stream.flush();
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         return;
     }
 
@@ -257,7 +272,7 @@ fn handle_client(
         let req_tok = clean_path.strip_prefix("/r/").unwrap_or("");
         if !constant_time_eq(req_tok, token) {
             let _ = send_http_text(stream, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden");
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             return;
         }
         let _ = tx.send(ReceiveServerEvent::ClientConnected);
@@ -265,6 +280,8 @@ fn handle_client(
         let header = format!(
             "HTTP/1.1 200 OK\r\n\
              Content-Type: text/html; charset=utf-8\r\n\
+             X-Content-Type-Options: nosniff\r\n\
+             Content-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n\
              Content-Length: {}\r\n\
              Connection: close\r\n\
              Cache-Control: no-cache, no-store\r\n\r\n",
@@ -278,7 +295,7 @@ fn handle_client(
         let req_tok = clean_path.strip_prefix("/upload/").unwrap_or("");
         if !constant_time_eq(req_tok, token) {
             let _ = send_http_text(stream, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden");
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             return;
         }
         handle_multipart_upload(stream, &headers, leftover, save_dir, tx);
@@ -286,7 +303,7 @@ fn handle_client(
         let req_tok = clean_path.strip_prefix("/text/").unwrap_or("");
         if !constant_time_eq(req_tok, token) {
             let _ = send_http_text(stream, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden");
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             return;
         }
         handle_text_receive(stream, &headers, leftover, tx);
@@ -296,7 +313,7 @@ fn handle_client(
         let _ = send_http_text(stream, "404 Not Found", "text/plain; charset=utf-8", "Not Found");
     }
 
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn handle_text_receive(
@@ -342,7 +359,17 @@ fn handle_text_receive(
     let take_from_leftover = content_len.min(leftover.len());
     body.extend_from_slice(&leftover[..take_from_leftover]);
 
+    let body_deadline = Instant::now() + Duration::from_secs(15);
     while body.len() < content_len {
+        if Instant::now() > body_deadline {
+            let _ = send_http_text(
+                stream,
+                "408 Request Timeout",
+                "application/json",
+                "{\"error\":\"Text upload timed out\"}",
+            );
+            return;
+        }
         let mut tmp = [0u8; 4096];
         let to_read = (content_len - body.len()).min(tmp.len());
         match stream.read(&mut tmp[..to_read]) {
@@ -438,20 +465,24 @@ impl PartFileGuard {
         }
         for attempt in 0..1000u32 {
             let candidate = numbered_candidate_path(dir, safe_filename, attempt);
-            if !candidate.exists() {
-                match fs::rename(&self.part_path, &candidate) {
+            match fs::hard_link(&self.part_path, &candidate) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&self.part_path);
+                    self.committed = true;
+                    return Ok(candidate);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) if !candidate.exists() => match fs::rename(&self.part_path, &candidate) {
                     Ok(()) => {
                         self.committed = true;
                         return Ok(candidate);
                     }
-                    Err(e) if candidate.exists() => {
-                        let _ = e;
-                        continue;
-                    }
+                    Err(_) if candidate.exists() => continue,
                     Err(e) => {
                         return Err(format!("Failed to finalize file: {}", e));
                     }
-                }
+                },
+                Err(_) => continue,
             }
         }
         Err("Too many filename collisions in receive folder".to_string())
@@ -467,8 +498,8 @@ impl Drop for PartFileGuard {
     }
 }
 
-fn handle_multipart_upload(
-    stream: &mut TcpStream,
+pub(crate) fn handle_multipart_upload<S: Read + Write>(
+    stream: &mut S,
     headers: &HashMap<String, String>,
     leftover: Vec<u8>,
     save_dir: &Path,
@@ -518,6 +549,16 @@ fn handle_multipart_upload(
                 );
                 return;
             }
+        }
+    } else if let Some(free) = available_disk_bytes(save_dir) {
+        if free < FREE_SPACE_SAFETY_MARGIN {
+            let _ = send_http_text(
+                stream,
+                "507 Insufficient Storage",
+                "application/json",
+                "{\"error\":\"Not enough free disk space\"}",
+            );
+            return;
         }
     }
 
@@ -572,23 +613,29 @@ enum UploadError {
     Io(String),
 }
 
-struct StreamSource<'a> {
-    stream: &'a mut TcpStream,
+struct StreamSource<'a, S: Read> {
+    stream: &'a mut S,
     buf: Vec<u8>,
+    scratch: Vec<u8>,
     bytes_received: u64,
     max_bytes: u64,
     eof: bool,
+    window_start: Instant,
+    window_bytes: u64,
 }
 
-impl<'a> StreamSource<'a> {
-    fn new(stream: &'a mut TcpStream, initial: Vec<u8>, expected_len: Option<u64>) -> Self {
+impl<'a, S: Read> StreamSource<'a, S> {
+    fn new(stream: &'a mut S, initial: Vec<u8>, expected_len: Option<u64>) -> Self {
         let initial_len = initial.len() as u64;
         Self {
             stream,
             buf: initial,
+            scratch: vec![0u8; STREAM_BUF_SIZE],
             bytes_received: initial_len,
             max_bytes: expected_len.unwrap_or(MAX_UPLOAD_BYTES).min(MAX_UPLOAD_BYTES),
             eof: false,
+            window_start: Instant::now(),
+            window_bytes: 0,
         }
     }
 
@@ -601,8 +648,15 @@ impl<'a> StreamSource<'a> {
             return Ok(0);
         }
 
-        let mut tmp = [0u8; STREAM_BUF_SIZE];
-        match self.stream.read(&mut tmp) {
+        if self.window_start.elapsed() >= Duration::from_secs(30) {
+            if self.window_bytes < 16 * 1024 {
+                return Err(UploadError::Io("Upload stalled or too slow".into()));
+            }
+            self.window_start = Instant::now();
+            self.window_bytes = 0;
+        }
+
+        match self.stream.read(&mut self.scratch) {
             Ok(0) => {
                 self.eof = true;
                 Ok(0)
@@ -613,8 +667,9 @@ impl<'a> StreamSource<'a> {
                     return Err(UploadError::PayloadTooLarge);
                 }
                 let allowed = ((self.max_bytes - self.bytes_received) as usize).min(n);
-                self.buf.extend_from_slice(&tmp[..allowed]);
+                self.buf.extend_from_slice(&self.scratch[..allowed]);
                 self.bytes_received += allowed as u64;
+                self.window_bytes += allowed as u64;
                 Ok(allowed)
             }
             Err(e) => Err(UploadError::Io(format!("Network read error: {}", e))),
@@ -622,8 +677,8 @@ impl<'a> StreamSource<'a> {
     }
 }
 
-fn stream_multipart_parts(
-    src: &mut StreamSource<'_>,
+fn stream_multipart_parts<S: Read>(
+    src: &mut StreamSource<'_, S>,
     boundary: &str,
     save_dir: &Path,
     expected_len: Option<u64>,
@@ -696,27 +751,36 @@ fn stream_multipart_parts(
             None
         };
 
-        // 3. Stream part payload until next `\r\n--{boundary}`
+        // 3. Stream part payload until next `\r\n--{boundary}` followed by `--`, `\r\n`, or `\n`
         let is_last_part = loop {
             if let Some(pos) = find_subsequence(&src.buf, &part_marker) {
-                if let Some((_, ref mut pf)) = guard {
-                    pf.write_all(&src.buf[..pos])
-                        .map_err(|e| UploadError::Io(format!("Disk write error: {}", e)))?;
-                }
                 let after = pos + part_marker.len();
                 while src.buf.len() < after + 2 && !src.eof {
                     src.fill()?;
                 }
-                let end_reached =
+                let is_closing =
                     src.buf.len() >= after + 2 && &src.buf[after..after + 2] == b"--";
-                let consume = if end_reached {
+                let is_crlf =
+                    src.buf.len() >= after + 2 && &src.buf[after..after + 2] == b"\r\n";
+                let is_lf = src.buf.len() >= after + 1 && src.buf[after] == b'\n';
+
+                if !is_closing && !is_crlf && !is_lf {
+                    if let Some((_, ref mut pf)) = guard {
+                        pf.write_all(&src.buf[..after.min(src.buf.len())])
+                            .map_err(|e| UploadError::Io(format!("Disk write error: {}", e)))?;
+                    }
+                    src.buf.drain(..after.min(src.buf.len()));
+                    continue;
+                }
+
+                if let Some((_, ref mut pf)) = guard {
+                    pf.write_all(&src.buf[..pos])
+                        .map_err(|e| UploadError::Io(format!("Disk write error: {}", e)))?;
+                }
+                let consume = if is_closing || is_crlf {
                     after + 2
-                } else if src.buf.len() >= after + 2 && &src.buf[after..after + 2] == b"\r\n" {
-                    after + 2
-                } else if src.buf.len() >= after + 1 && src.buf[after] == b'\n' {
-                    after + 1
                 } else {
-                    after
+                    after + 1
                 };
                 src.buf.drain(..consume.min(src.buf.len()));
 
@@ -724,7 +788,7 @@ fn stream_multipart_parts(
                     let final_path = pf.commit_to(save_dir, &safe_name).map_err(UploadError::Io)?;
                     saved.push(final_path);
                 }
-                break end_reached;
+                break is_closing;
             }
 
             // Safely flush everything except the tail that could contain a split boundary
@@ -798,17 +862,33 @@ fn extract_boundary(content_type: &str) -> Option<String> {
 fn extract_part_filename(headers_block: &str) -> Option<String> {
     for line in headers_block.lines() {
         if line.to_ascii_lowercase().starts_with("content-disposition:") {
-            // Prefer filename="..."
-            for part in line.split(';') {
-                let p = part.trim();
-                if let Some((k, v)) = p.split_once('=') {
-                    if k.trim().eq_ignore_ascii_case("filename") {
-                        let name = v.trim().trim_matches('"');
+            let lower = line.to_ascii_lowercase();
+            // Search delimiter- & quote-aware so `myfilename=` doesn't match and semicolons inside quotes are preserved.
+            let mut search_from = 0usize;
+            while let Some(rel) = lower[search_from..].find("filename=") {
+                let pos = search_from + rel;
+                let prev_ok = pos == 0
+                    || matches!(
+                        lower.as_bytes()[pos - 1],
+                        b';' | b' ' | b'\t' | b':'
+                    );
+                if prev_ok {
+                    let after = line[pos + "filename=".len()..].trim_start();
+                    if let Some(quoted) = after.strip_prefix('"') {
+                        if let Some(end_q) = quoted.find('"') {
+                            let name = &quoted[..end_q];
+                            if !name.is_empty() {
+                                return Some(name.to_string());
+                            }
+                        }
+                    } else {
+                        let name = after.split(';').next().unwrap_or("").trim();
                         if !name.is_empty() {
                             return Some(name.to_string());
                         }
                     }
                 }
+                search_from = pos + "filename=".len();
             }
         }
     }
@@ -1307,6 +1387,10 @@ mod tests {
         assert_eq!(sanitize_filename("a<b>c:d\"e|f?g*.png"), "a_b_c_d_e_f_g_.png");
         assert_eq!(sanitize_filename("   ...  "), "uploaded_file");
         assert_eq!(sanitize_filename("note.txt...   "), "note.txt");
+        assert_eq!(
+            extract_part_filename("Content-Disposition: form-data; name=\"files\"; filename=\"notes;final.txt\""),
+            Some("notes;final.txt".to_string())
+        );
     }
 
     #[test]

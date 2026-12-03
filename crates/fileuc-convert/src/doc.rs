@@ -40,21 +40,6 @@ pub fn find_pdf2docx() -> Option<PathBuf> {
         }
     }
 
-    // 3. Check system / uv python environment if pdf2docx is installed on disk
-    if let Ok(user_profile) = std::env::var("USERPROFILE") {
-        let uv_dir = PathBuf::from(&user_profile)
-            .join("AppData")
-            .join("Roaming")
-            .join("uv")
-            .join("python")
-            .join("cpython-3.13-windows-x86_64-none");
-        let uv_python = uv_dir.join("python.exe");
-        let site_pkg = uv_dir.join("Lib").join("site-packages").join("pdf2docx");
-        if uv_python.exists() && site_pkg.exists() {
-            return Some(uv_python);
-        }
-    }
-
     None
 }
 

@@ -43,6 +43,14 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedDeviceRecord {
+    pub device_id: String,
+    pub device_name: String,
+    pub token_hash_hex: String,
+    pub paired_at_unix: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_trigger_modifier")]
@@ -75,6 +83,12 @@ pub struct AppSettings {
     pub pending_update: Option<PendingUpdate>,
     #[serde(default)]
     pub detailed_progress: bool,
+    #[serde(default)]
+    pub sync_device_id: String,
+    #[serde(default)]
+    pub paired_devices: Vec<PairedDeviceRecord>,
+    #[serde(default)]
+    pub mobile_sync_port: Option<u16>,
 }
 
 fn default_trigger_modifier() -> String {
@@ -137,6 +151,9 @@ impl Default for AppSettings {
             ffmpeg_path: None,
             pending_update: None,
             detailed_progress: false,
+            sync_device_id: String::new(),
+            paired_devices: Vec::new(),
+            mobile_sync_port: None,
         }
     }
 }
@@ -161,7 +178,68 @@ impl SettingsStore {
         PathBuf::from(app_data).join("FileUC").join("settings.json")
     }
 
-    pub fn load(&self) -> AppSettings {
+    fn lock_path(&self) -> PathBuf {
+        match self.path.file_name().and_then(|n| n.to_str()) {
+            Some(name) => self.path.with_file_name(format!("{name}.lock")),
+            None => self.path.with_extension("lock"),
+        }
+    }
+
+    fn with_lock<T, F: FnOnce() -> T>(&self, f: F) -> std::io::Result<T> {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(self.lock_path())?;
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::Storage::FileSystem::{
+                LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK,
+            };
+            use windows::Win32::System::IO::OVERLAPPED;
+
+            struct LockGuard {
+                handle: HANDLE,
+            }
+            impl Drop for LockGuard {
+                fn drop(&mut self) {
+                    let mut overlapped = OVERLAPPED::default();
+                    unsafe {
+                        let _ = UnlockFileEx(self.handle, 0, u32::MAX, u32::MAX, &mut overlapped);
+                    }
+                }
+            }
+
+            let handle = HANDLE(lock_file.as_raw_handle() as _);
+            let mut overlapped = OVERLAPPED::default();
+            unsafe {
+                LockFileEx(
+                    handle,
+                    LOCKFILE_EXCLUSIVE_LOCK,
+                    0,
+                    u32::MAX,
+                    u32::MAX,
+                    &mut overlapped,
+                )
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            }
+            let _guard = LockGuard { handle };
+            Ok(f())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = lock_file;
+            Ok(f())
+        }
+    }
+
+    fn load_unlocked(&self) -> AppSettings {
         if !self.path.exists() {
             return AppSettings::default();
         }
@@ -173,27 +251,68 @@ impl SettingsStore {
         if let Some(ref pending) = settings.pending_update {
             if !crate::updater::is_newer_version(&pending.version, env!("CARGO_PKG_VERSION")) {
                 settings.pending_update = None;
-                let _ = self.save(&settings);
+                let _ = self.save_unlocked(&settings);
             }
         }
         settings
     }
 
-    pub fn save(&self, settings: &AppSettings) -> Result<(), std::io::Error> {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+    fn save_unlocked(&self, settings: &AppSettings) -> Result<(), std::io::Error> {
         let json = serde_json::to_string_pretty(settings)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        fileuc_types::atomic_write_file(&self.path, json.as_bytes())
+    }
 
-        // Atomic write: write to temporary file first, then atomically rename
-        let tmp_path = self.path.with_extension(format!("tmp.{}", std::process::id()));
-        std::fs::write(&tmp_path, json.as_bytes())?;
+    pub fn load(&self) -> AppSettings {
+        self.with_lock(|| self.load_unlocked())
+            .unwrap_or_else(|_| self.load_unlocked())
+    }
 
-        if std::fs::rename(&tmp_path, &self.path).is_err() {
-            let _ = std::fs::remove_file(&self.path);
-            std::fs::rename(&tmp_path, &self.path)?;
+    pub fn save(&self, settings: &AppSettings) -> Result<(), std::io::Error> {
+        self.with_lock(|| self.save_unlocked(settings))?
+    }
+
+    pub fn update<F, R>(&self, mutator: F) -> Result<(AppSettings, R), std::io::Error>
+    where
+        F: FnOnce(&mut AppSettings) -> R,
+    {
+        self.with_lock(|| {
+            let mut st = self.load_unlocked();
+            let res = mutator(&mut st);
+            self.save_unlocked(&st)?;
+            Ok((st, res))
+        })?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_settings_store_concurrent_update_preserves_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("settings.json");
+        let store = std::sync::Arc::new(SettingsStore::new(store_path));
+
+        let mut handles = Vec::new();
+        for i in 0..8u64 {
+            let st_ref = store.clone();
+            handles.push(std::thread::spawn(move || {
+                let _ = st_ref.update(|s| {
+                    s.paired_devices.push(PairedDeviceRecord {
+                        device_id: format!("dev-{i}"),
+                        device_name: format!("Phone {i}"),
+                        token_hash_hex: format!("hash-{i}"),
+                        paired_at_unix: i,
+                    });
+                });
+            }));
         }
-        Ok(())
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_st = store.load();
+        assert_eq!(final_st.paired_devices.len(), 8);
     }
 }

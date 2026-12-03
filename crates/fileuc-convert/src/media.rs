@@ -1,7 +1,6 @@
 use fileuc_types::ConvertError;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -9,51 +8,33 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub fn find_ffmpeg() -> Option<PathBuf> {
-    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            // 1. Check next to current executable
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(parent) = exe.parent() {
-                    let next_to_exe = parent.join("ffmpeg.exe");
-                    if next_to_exe.exists() {
-                        return Some(next_to_exe);
-                    }
-                    let engines_ffmpeg = parent.join("engines").join("ffmpeg").join("ffmpeg.exe");
-                    if engines_ffmpeg.exists() {
-                        return Some(engines_ffmpeg);
-                    }
-                }
-            }
+    // 1. Managed FileUC plugin folder (%LOCALAPPDATA%\FileUC\plugins\ffmpeg\ffmpeg.exe)
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let plugin_ffmpeg = PathBuf::from(local_app_data)
+            .join("FileUC")
+            .join("plugins")
+            .join("ffmpeg")
+            .join("ffmpeg.exe");
+        if plugin_ffmpeg.is_file() {
+            return Some(plugin_ffmpeg);
+        }
+    }
 
-            // 2. Check standard system installations
-            let candidates = [
-                PathBuf::from(r"C:\Program Files\FileUC\engines\ffmpeg\ffmpeg.exe"),
-                PathBuf::from(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
-                PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"),
-                PathBuf::from("ffmpeg.exe"),
-            ];
-            for c in &candidates {
-                if c.exists() {
-                    return Some(c.clone());
-                }
+    // 2. Next to current executable (<exe_dir>\ffmpeg.exe or <exe_dir>\engines\ffmpeg\ffmpeg.exe)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let next_to_exe = parent.join("ffmpeg.exe");
+            if next_to_exe.is_file() {
+                return Some(next_to_exe);
             }
+            let engines_ffmpeg = parent.join("engines").join("ffmpeg").join("ffmpeg.exe");
+            if engines_ffmpeg.is_file() {
+                return Some(engines_ffmpeg);
+            }
+        }
+    }
 
-            // 3. Fall back to system PATH
-            let mut cmd = Command::new("ffmpeg");
-            cmd.arg("-version");
-            #[cfg(windows)]
-            {
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            if let Ok(output) = cmd.output() {
-                if output.status.success() {
-                    return Some(PathBuf::from("ffmpeg"));
-                }
-            }
-            None
-        })
-        .clone()
+    None
 }
 
 fn safe_path_arg(path: &Path) -> std::path::PathBuf {
