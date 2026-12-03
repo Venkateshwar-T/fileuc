@@ -1,0 +1,10 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.iml
+.idea/
+app/src/main/jniLibs/
+app/src/main/kotlin/uniffi/

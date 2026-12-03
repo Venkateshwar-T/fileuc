@@ -157,7 +157,6 @@ fn test_chip_layout_adaptive_no_overflow() {
 
     let rects = compute_chip_layout(
         &actions,
-        false,
         bar_left,
         bar_top,
         bar_w,
@@ -206,7 +205,6 @@ fn test_chip_layout_flip_above() {
 
     let rects = compute_chip_layout(
         &actions,
-        false,
         bar_left,
         bar_top,
         bar_w,
@@ -435,4 +433,50 @@ fn test_empty_state_receive_send_quick_qr_matching() {
     ];
     let recv_filtered = match_actions("receive", &with_files_actions);
     assert_eq!(recv_filtered, vec![ConversionAction::ReceiveFiles]);
+}
+
+#[test]
+fn test_paired_device_chips_matching_and_hit_testing() {
+    use fileuc_hud::{PairedDeviceChip, SearchChipAction};
+
+    let fonts = FontContext::new();
+    let mut hud = SearchHudState::new(
+        &[ConversionAction::ToPng, ConversionAction::Share],
+        1.0,
+        false,
+        &fonts,
+    );
+    assert_eq!(hud.matched_chips.len(), 2);
+
+    hud.set_paired_devices(
+        &[
+            PairedDeviceChip {
+                device_id: "mob-1".into(),
+                device_name: "Pixel 8".into(),
+                is_online: true,
+            },
+            PairedDeviceChip {
+                device_id: "mob-2".into(),
+                device_name: "Galaxy S24".into(),
+                is_online: false,
+            },
+        ],
+        &fonts,
+    );
+
+    assert_eq!(hud.matched_chips.len(), 4);
+    assert_eq!(hud.chip_rects.len(), 4);
+
+    for (idx, &(rx, ry, rw, rh)) in hud.chip_rects.iter().enumerate() {
+        assert_eq!(hud.hit_test_chip(rx + rw / 2.0, ry + rh / 2.0), Some(idx));
+    }
+
+    hud.paste_text("pixel", &fonts);
+    match hud.selected_chip_action() {
+        Some(SearchChipAction::SendToPairedDevice(d)) => {
+            assert_eq!(d.device_id, "mob-1");
+            assert!(d.is_online);
+        }
+        other => panic!("Expected SendToPairedDevice(mob-1), got {other:?}"),
+    }
 }

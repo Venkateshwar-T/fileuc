@@ -37,3 +37,13 @@ scripts/
 GIT_AUTO_UPDATE.md
 GITHUB_CI_WORKFLOW.md
 GITHUB_RELEASE_WORKFLOW.md
+FILEUC_MOBILE.md
+
+# Android Build & Signing Secrets
+*.jks
+*.keystore
+mobile/android/keystore.properties
+mobile/android/.gradle/
+mobile/android/app/build/
+mobile/android/build/
+mobile/android/.kotlin/

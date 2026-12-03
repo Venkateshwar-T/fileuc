@@ -1,11 +1,74 @@
 <script lang="ts">
-  import { store } from '../stores/settings.svelte';
+  import { onDestroy } from 'svelte';
+  import { store, type MobileDownloadUiState } from '../stores/settings.svelte';
   import Keycap from '../components/Keycap.svelte';
   import Card from '../components/Card.svelte';
-  import { Image, FileText, FileArchive, Film, Archive, Smartphone } from 'lucide-svelte';
+  import { Image, FileText, FileArchive, Film, Archive, Smartphone, Send, Clipboard, QrCode, Download, ChevronDown, ChevronUp } from 'lucide-svelte';
 
   let activeHudTab = $state<'donut' | 'search'>('donut');
   const isDark = $derived(store.isDarkMode);
+  let mobileDownloadExpanded = $state(false);
+  let mobileDownload = $state<MobileDownloadUiState | null>(null);
+  let mobileDownloadError = $state<string | null>(null);
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+  function clearPoll() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  async function toggleMobileDownload() {
+    if (mobileDownloadExpanded) {
+      mobileDownloadExpanded = false;
+      clearPoll();
+      void store.stopMobileDownloadServer();
+      return;
+    }
+
+    mobileDownloadExpanded = true;
+    mobileDownloadError = null;
+    clearPoll();
+
+    try {
+      await store.startMobileDownloadServer();
+    } catch (e) {
+      mobileDownloadError = typeof e === 'string' ? e : 'Start FileUC background app to enable phone download.';
+      return;
+    }
+
+    const checkState = async (): Promise<boolean> => {
+      const next = await store.getMobileDownloadState();
+      if (!next) return false;
+      mobileDownload = next;
+      if (!next.available) {
+        mobileDownloadError = 'Android app installer is not bundled in this build.';
+        return true;
+      }
+      return Boolean(next.active && next.qr_svg_path);
+    };
+
+    if (await checkState()) return;
+
+    let attempts = 0;
+    pollTimer = setInterval(async () => {
+      attempts += 1;
+      if (!mobileDownloadExpanded || (await checkState()) || attempts >= 25) {
+        clearPoll();
+        if (mobileDownloadExpanded && !mobileDownload?.active && !mobileDownloadError) {
+          mobileDownloadError = 'Timed out preparing local download portal. Try again.';
+        }
+      }
+    }, 120);
+  }
+
+  onDestroy(() => {
+    clearPoll();
+    if (mobileDownloadExpanded) {
+      void store.stopMobileDownloadServer();
+    }
+  });
 
   interface DonutSlice {
     label: string;
@@ -336,6 +399,73 @@
     </Card>
   </div>
 
+  <!-- Android Companion Download (Collapsed by Default) -->
+  <div>
+    <Card class="p-0 overflow-hidden">
+      <button
+        type="button"
+        onclick={toggleMobileDownload}
+        class="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-dark-control/40 transition-colors cursor-pointer"
+      >
+        <div class="flex items-center gap-3 min-w-0">
+          <div class="p-2 rounded-lg shrink-0 text-accent" style="background-color: rgba(112, 102, 224, 0.12);">
+            <Smartphone size={16} />
+          </div>
+          <div class="min-w-0">
+            <div class="text-sm font-semibold text-gray-100">Get FileUC for Android</div>
+            <div class="text-xs text-gray-400 mt-0.5 truncate">
+              Install the companion app directly from this PC over Wi-Fi
+            </div>
+          </div>
+        </div>
+        <div class="flex items-center gap-1.5 text-xs font-medium text-gray-400 shrink-0">
+          <span>{mobileDownloadExpanded ? 'Hide' : 'Download'}</span>
+          {#if mobileDownloadExpanded}
+            <ChevronUp size={15} />
+          {:else}
+            <ChevronDown size={15} />
+          {/if}
+        </div>
+      </button>
+
+      {#if mobileDownloadExpanded}
+        <div class="px-4 pb-4 pt-3 border-t border-dark-border flex items-center gap-5">
+          {#if mobileDownloadError}
+            <div class="w-full py-3 text-xs text-amber-400">
+              {mobileDownloadError}
+            </div>
+          {:else if mobileDownload?.active && mobileDownload?.qr_svg_path}
+            <div class="p-2.5 bg-white rounded-lg shrink-0">
+              <svg
+                viewBox="0 0 {mobileDownload.qr_size} {mobileDownload.qr_size}"
+                class="w-36 h-36 text-gray-900"
+                shape-rendering="crispEdges"
+              >
+                <path d={mobileDownload.qr_svg_path} fill="currentColor" />
+              </svg>
+            </div>
+            <div class="space-y-1.5 min-w-0 flex-1">
+              <div class="text-sm font-semibold text-gray-100">Scan to Install Android App</div>
+              <div class="text-xs text-gray-400 leading-relaxed">
+                Make sure your phone is on the same Wi-Fi, then scan this QR code with your phone's camera to open the download page.
+              </div>
+            </div>
+          {:else}
+            <div class="w-36 h-36 rounded-lg bg-dark-control border border-dark-border flex items-center justify-center text-xs text-gray-400 shrink-0 text-center px-3">
+              Preparing QR code...
+            </div>
+            <div class="space-y-1.5 min-w-0 flex-1">
+              <div class="text-sm font-semibold text-gray-100">Scan to Install Android App</div>
+              <div class="text-xs text-gray-400 leading-relaxed">
+                Starting the local Wi-Fi download page...
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </Card>
+  </div>
+
   <!-- Features & Capabilities -->
   <div>
     <div class="text-[11px] font-semibold uppercase tracking-wider text-gray-400 mb-2.5">
@@ -417,16 +547,76 @@
         </div>
       </Card>
 
-      <!-- Feature 6: File Share -->
+      <!-- Feature 6: QR & Internet Sharing -->
+      <Card>
+        <div class="flex items-start gap-3">
+          <div class="p-2 rounded-lg shrink-0 text-accent" style="background-color: rgba(112, 102, 224, 0.12);">
+            <QrCode size={16} />
+          </div>
+          <div>
+            <div class="text-sm font-semibold text-gray-100">Local &amp; Internet QR Share</div>
+            <div class="text-xs text-gray-400 mt-1 leading-normal">
+              Share files over Wi-Fi or the Internet via QR, or press <strong class="text-gray-200 font-semibold">{store.settings.qr_shortcut}</strong> for Instant QR.
+            </div>
+          </div>
+        </div>
+      </Card>
+
+      <!-- Feature 7: Android Companion Pairing -->
       <Card>
         <div class="flex items-start gap-3">
           <div class="p-2 rounded-lg shrink-0 text-accent" style="background-color: rgba(112, 102, 224, 0.12);">
             <Smartphone size={16} />
           </div>
           <div>
-            <div class="text-sm font-semibold text-gray-100">File Share</div>
+            <div class="text-sm font-semibold text-gray-100">Android Companion App</div>
             <div class="text-xs text-gray-400 mt-1 leading-normal">
-              Stream and share files via QR scan, or press <strong class="text-gray-200 font-semibold">{store.settings.qr_shortcut}</strong> for Instant QR generator.
+              Pair up to 2 Android phones over Wi-Fi in Preferences for instant Share Sheet uploads and direct transfers.
+            </div>
+          </div>
+        </div>
+      </Card>
+
+      <!-- Feature 8: Targeted Device Push -->
+      <Card>
+        <div class="flex items-start gap-3">
+          <div class="p-2 rounded-lg shrink-0 text-accent" style="background-color: rgba(112, 102, 224, 0.12);">
+            <Send size={16} />
+          </div>
+          <div>
+            <div class="text-sm font-semibold text-gray-100">One-Tap Device Send</div>
+            <div class="text-xs text-gray-400 mt-1 leading-normal">
+              Press <strong class="text-gray-200 font-semibold">{store.settings.search_shortcut}</strong> or click a paired phone chip to send files directly without opening a popup.
+            </div>
+          </div>
+        </div>
+      </Card>
+
+      <!-- Feature 9: Bidirectional Clipboard Sync -->
+      <Card>
+        <div class="flex items-start gap-3">
+          <div class="p-2 rounded-lg shrink-0 text-accent" style="background-color: rgba(112, 102, 224, 0.12);">
+            <Clipboard size={16} />
+          </div>
+          <div>
+            <div class="text-sm font-semibold text-gray-100">Clipboard &amp; Link Sync</div>
+            <div class="text-xs text-gray-400 mt-1 leading-normal">
+              Beam links or copied notes between PC and phone via <strong class="text-gray-200 font-semibold">{store.settings.search_shortcut}</strong> or the mobile Quick Send card.
+            </div>
+          </div>
+        </div>
+      </Card>
+
+      <!-- Feature 10: Receive from Phone Dropzone -->
+      <Card>
+        <div class="flex items-start gap-3">
+          <div class="p-2 rounded-lg shrink-0 text-accent" style="background-color: rgba(112, 102, 224, 0.12);">
+            <Download size={16} />
+          </div>
+          <div>
+            <div class="text-sm font-semibold text-gray-100">Receive Dropzone</div>
+            <div class="text-xs text-gray-400 mt-1 leading-normal">
+              Accept uploads from any phone straight into your PC folder via the tray menu or Receive QR popup.
             </div>
           </div>
         </div>

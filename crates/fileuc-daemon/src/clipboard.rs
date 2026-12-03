@@ -18,13 +18,7 @@ pub struct ClipboardPayload {
 }
 
 pub fn get_desktop_dir() -> PathBuf {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let desk = PathBuf::from(&profile).join("Desktop");
-        if desk.exists() {
-            return desk;
-        }
-    }
-    std::env::temp_dir()
+    crate::qr_export::get_desktop_dir()
 }
 
 pub fn is_url_string(s: &str) -> bool {

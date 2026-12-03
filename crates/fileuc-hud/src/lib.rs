@@ -9,8 +9,7 @@ pub mod hud_window;
 pub mod password_card;
 pub mod progress_ring;
 pub mod qr_card;
-pub mod qr_encode;
-pub mod qrcodegen;
+pub use fileuc_types::{qr_encode, qrcodegen};
 pub mod quick_qr_card;
 pub mod reduce_size_card;
 pub mod renderer;
@@ -34,11 +33,14 @@ pub use font::FontContext;
 pub use hud_window::HudWindow;
 pub use password_card::{render_password_card, PasswordCardMode, PasswordCardState};
 pub use progress_ring::{ProgressState, ProgressTracker};
-pub use qr_card::{render_qr_card, QrCardState, QrShareStatus, QrShareTab};
+pub use qr_card::{render_qr_card, QrCardMode, QrCardState, QrPairedDeviceBtn, QrShareStatus, QrShareTab};
 pub use quick_qr_card::{render_quick_qr_card, QuickQrCardState, QuickQrTab};
 pub use reduce_size_card::{render_reduce_size_card, ReduceSizeCardState, SizeUnit};
 pub use renderer::{render_donut, render_progress, DonutState};
-pub use search_hud::{expand_to_leaf_actions, render_search_hud, ClipboardPreview, SearchHudState};
+pub use search_hud::{
+    expand_to_leaf_actions, render_search_hud, ClipboardPreview, PairedDeviceChip,
+    SearchChipAction, SearchHudState,
+};
 pub use smart_filter::filter_actions;
 pub use spring::Spring;
 pub use surface::BlitSurface;

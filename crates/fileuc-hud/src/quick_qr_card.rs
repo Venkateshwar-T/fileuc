@@ -4,15 +4,17 @@
 
 use crate::card_common::{
     draw_action_button, draw_card_body, draw_card_shadow, draw_close_button, draw_input_box,
-    draw_text_cursor, is_cursor_visible, push_rounded_rect,
+    draw_qr_matrix, draw_segmented_tabs_ex, draw_text_cursor, is_cursor_visible, push_rounded_rect,
+    QrPixmapCache,
 };
 use crate::font::FontContext;
 use crate::qr_encode::QrCode;
 use crate::spring::Spring;
 use crate::theme::Theme;
+use std::sync::Mutex;
 use std::time::Instant;
 use tiny_skia::{
-    Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform,
+    Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +36,7 @@ pub struct QuickQrCardState {
     pub saved_feedback_timer: Option<Instant>,
     pub last_cursor_visible: bool,
     pub dpi_scale: f32,
+    qr_cache: Mutex<Option<QrPixmapCache>>,
 }
 
 impl QuickQrCardState {
@@ -53,6 +56,7 @@ impl QuickQrCardState {
             saved_feedback_timer: None,
             last_cursor_visible: true,
             dpi_scale,
+            qr_cache: Mutex::new(None),
         }
     }
 
@@ -186,17 +190,15 @@ impl QuickQrCardState {
             self.last_cursor_visible = cur_visible;
         }
 
-        let mut feedback_active = false;
+        let mut feedback_expired = false;
         if let Some(t) = self.saved_feedback_timer {
-            if t.elapsed().as_secs_f32() < 1.8 {
-                feedback_active = true;
-            } else {
+            if t.elapsed().as_secs_f32() >= 1.8 {
                 self.saved_feedback_timer = None;
-                feedback_active = true;
+                feedback_expired = true;
             }
         }
 
-        animating || blink_changed || feedback_active
+        animating || blink_changed || feedback_expired
     }
 
     pub fn card_bounds(&self, cx: f32, cy: f32) -> (f32, f32, f32, f32) {
@@ -335,108 +337,54 @@ pub fn render_quick_qr_card(
         true,
     );
 
-    // 5. Segmented Tabs: [ LINK | TEXT | WI-FI ] (14.0px font size)
+    // 5. Segmented Tabs: [ LINK | TEXT | WI-FI ] (via unified card_common)
     let tab_w = 240.0 * dpi * scale;
     let tab_h = 30.0 * dpi * scale;
     let tab_left = cx - tab_w / 2.0;
     let tab_top = top + 50.0 * dpi * scale;
-    let seg_w = tab_w / 3.0;
 
-    // Segmented container background
-    let mut tab_container_pb = PathBuilder::new();
-    push_rounded_rect(&mut tab_container_pb, tab_left, tab_top, tab_w, tab_h, 8.0 * dpi * scale);
-    if let Some(container_path) = tab_container_pb.finish() {
-        let mut bg_paint = Paint::default();
-        if theme.is_dark {
-            bg_paint.set_color_rgba8(36, 36, 40, 255);
+    let active_idx = match state.tab {
+        QuickQrTab::Link => 0,
+        QuickQrTab::Text => 1,
+        QuickQrTab::Wifi => 2,
+    };
+    let hovered_idx = state.hovered_tab.and_then(|t| {
+        if state.is_tab_enabled(t) {
+            Some(match t {
+                QuickQrTab::Link => 0,
+                QuickQrTab::Text => 1,
+                QuickQrTab::Wifi => 2,
+            })
         } else {
-            bg_paint.set_color_rgba8(238, 239, 242, 255);
+            None
         }
-        bg_paint.anti_alias = true;
-        pixmap.fill_path(&container_path, &bg_paint, FillRule::Winding, Transform::identity(), None);
-
-        let mut border_paint = Paint::default();
-        border_paint.set_color(theme.border_subtle);
-        border_paint.anti_alias = true;
-        let stroke = Stroke {
-            width: 1.0 * dpi * scale,
-            ..Default::default()
-        };
-        pixmap.stroke_path(&container_path, &border_paint, &stroke, Transform::identity(), None);
-    }
-
-    let tabs = [
-        (QuickQrTab::Link, "LINK"),
-        (QuickQrTab::Text, "TEXT"),
-        (QuickQrTab::Wifi, "WI-FI"),
-    ];
-
-    for (i, (t, label)) in tabs.iter().enumerate() {
-        let seg_left = tab_left + (i as f32) * seg_w;
-        let is_active = state.tab == *t;
-        let is_enabled = state.is_tab_enabled(*t);
-        let is_hovered = state.hovered_tab == Some(*t) && is_enabled && !is_active;
-
-        if is_active {
-            let mut active_pb = PathBuilder::new();
-            push_rounded_rect(
-                &mut active_pb,
-                seg_left + 2.0 * dpi * scale,
-                tab_top + 2.0 * dpi * scale,
-                seg_w - 4.0 * dpi * scale,
-                tab_h - 4.0 * dpi * scale,
-                6.5 * dpi * scale,
-            );
-            if let Some(active_path) = active_pb.finish() {
-                let mut active_paint = Paint::default();
-                active_paint.set_color(theme.slice_hover_fill); // Active brand accent
-                active_paint.anti_alias = true;
-                pixmap.fill_path(&active_path, &active_paint, FillRule::Winding, Transform::identity(), None);
-            }
-        } else if is_hovered {
-            let mut hov_pb = PathBuilder::new();
-            push_rounded_rect(
-                &mut hov_pb,
-                seg_left + 2.0 * dpi * scale,
-                tab_top + 2.0 * dpi * scale,
-                seg_w - 4.0 * dpi * scale,
-                tab_h - 4.0 * dpi * scale,
-                6.5 * dpi * scale,
-            );
-            if let Some(hov_path) = hov_pb.finish() {
-                let mut hov_paint = Paint::default();
-                if theme.is_dark {
-                    hov_paint.set_color_rgba8(255, 255, 255, 14);
-                } else {
-                    hov_paint.set_color_rgba8(0, 0, 0, 10);
-                }
-                hov_paint.anti_alias = true;
-                pixmap.fill_path(&hov_path, &hov_paint, FillRule::Winding, Transform::identity(), None);
-            }
+    });
+    let mut disabled = [usize::MAX; 3];
+    let mut disabled_count = 0usize;
+    for (idx, t) in [QuickQrTab::Link, QuickQrTab::Text, QuickQrTab::Wifi]
+        .iter()
+        .enumerate()
+    {
+        if !state.is_tab_enabled(*t) {
+            disabled[disabled_count] = idx;
+            disabled_count += 1;
         }
-
-        let text_color = if is_active {
-            Color::from_rgba8(255, 255, 255, 255)
-        } else if !is_enabled {
-            if theme.is_dark {
-                Color::from_rgba8(110, 110, 120, 120)
-            } else {
-                Color::from_rgba8(170, 170, 180, 140)
-            }
-        } else {
-            theme.text_secondary
-        };
-
-        fonts.draw_text_centered(
-            pixmap,
-            label,
-            seg_left + seg_w / 2.0,
-            tab_top + tab_h / 2.0,
-            14.5 * dpi * scale,
-            text_color,
-            is_active,
-        );
     }
+    draw_segmented_tabs_ex(
+        pixmap,
+        tab_left,
+        tab_top,
+        tab_w,
+        tab_h,
+        &["LINK", "TEXT", "WI-FI"],
+        active_idx,
+        hovered_idx,
+        &disabled[..disabled_count],
+        scale,
+        dpi,
+        theme,
+        fonts,
+    );
 
     // 6. Subtitle / Wi-Fi Network Name (14.0px font size)
     let sub_y = top + 94.0 * dpi * scale;
@@ -500,33 +448,15 @@ pub fn render_quick_qr_card(
 
     // 8. Draw QR Modules or Placeholder
     if let Some(ref matrix) = state.qr_matrix {
-        let n = matrix.len();
-        if n > 0 {
-            let quiet_modules = 4.0;
-            let total_modules = (n as f32) + quiet_modules * 2.0;
-            let module_size = pad_size / total_modules;
-            let pad_margin = quiet_modules * module_size;
-
-            let mut qr_pb = PathBuilder::new();
-            for r in 0..n {
-                for c in 0..n {
-                    if matrix[r][c] {
-                        let mx = pad_left + pad_margin + (c as f32) * module_size;
-                        let my = pad_top + pad_margin + (r as f32) * module_size;
-                        if let Some(rect) = Rect::from_xywh(mx, my, module_size + 0.1, module_size + 0.1) {
-                            qr_pb.push_rect(rect);
-                        }
-                    }
-                }
-            }
-
-            if let Some(qr_path) = qr_pb.finish() {
-                let mut qr_paint = Paint::default();
-                qr_paint.set_color_rgba8(16, 16, 18, 255); // Deep Jet Black ink
-                qr_paint.anti_alias = true;
-                pixmap.fill_path(&qr_path, &qr_paint, FillRule::Winding, Transform::identity(), None);
-            }
-        }
+        draw_qr_matrix(
+            pixmap,
+            &state.qr_cache,
+            matrix,
+            pad_left,
+            pad_top,
+            pad_size,
+            [16, 16, 18, 255],
+        );
     } else {
         // Large, clear placeholder when input is empty
         let hint_center_y = pad_top + pad_size / 2.0;

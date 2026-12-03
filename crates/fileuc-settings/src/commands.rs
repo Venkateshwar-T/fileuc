@@ -1,6 +1,8 @@
 use crate::plugin_manager;
 use crate::store::{AppSettings, SettingsStore};
-use fileuc_types::{ActiveConversionInfo, IpcMessage};
+use fileuc_types::{
+    local_state_dir, ActiveConversionInfo, IpcMessage, MobileDownloadUiState, MobilePairingUiState,
+};
 use serde::Serialize;
 use tauri::Emitter;
 use windows::core::w;
@@ -9,16 +11,18 @@ use windows::Win32::System::Memory::{
     MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
 };
 
+fn try_notify_daemon(msg: IpcMessage) -> Result<(), String> {
+    let payload = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(r"\\.\pipe\fileuc_ipc_pipe")
+        .map_err(|_| "FileUC background service is not running.".to_string())?;
+    use std::io::Write;
+    file.write_all(&payload).map_err(|e| e.to_string())
+}
+
 pub fn notify_daemon(msg: IpcMessage) {
-    if let Ok(payload) = serde_json::to_vec(&msg) {
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .write(true)
-            .open(r"\\.\pipe\fileuc_ipc_pipe")
-        {
-            use std::io::Write;
-            let _ = file.write_all(&payload);
-        }
-    }
+    let _ = try_notify_daemon(msg);
 }
 
 #[derive(Serialize)]
@@ -58,7 +62,25 @@ pub fn get_settings() -> Result<AppSettings, String> {
 #[tauri::command]
 pub fn save_settings(new_settings: AppSettings) -> Result<(), String> {
     let store = SettingsStore::default();
-    store.save(&new_settings).map_err(|e| e.to_string())?;
+    store
+        .update(|st| {
+            // Preserve runtime/sync fields mutated asynchronously by daemon / dedicated endpoints
+            let preserved_devices = std::mem::take(&mut st.paired_devices);
+            let preserved_service = st.service_enabled;
+            let preserved_sync_id = std::mem::take(&mut st.sync_device_id);
+            let preserved_pending = st.pending_update.take();
+
+            *st = new_settings.clone();
+            st.paired_devices = preserved_devices;
+            st.service_enabled = preserved_service;
+            if st.sync_device_id.trim().is_empty() {
+                st.sync_device_id = preserved_sync_id;
+            }
+            if st.pending_update.is_none() {
+                st.pending_update = preserved_pending;
+            }
+        })
+        .map_err(|e| e.to_string())?;
     let _ = crate::autostart::set_auto_start(new_settings.auto_start);
     notify_daemon(IpcMessage::ReloadSettings);
     Ok(())
@@ -67,11 +89,12 @@ pub fn save_settings(new_settings: AppSettings) -> Result<(), String> {
 #[tauri::command]
 pub fn toggle_service(enabled: bool) -> Result<(), String> {
     let store = SettingsStore::default();
-    let mut st = store.load();
-    st.service_enabled = enabled;
-    let _ = store.save(&st);
-    notify_daemon(IpcMessage::ToggleService(enabled));
-    Ok(())
+    store
+        .update(|st| {
+            st.service_enabled = enabled;
+        })
+        .map_err(|e| e.to_string())?;
+    try_notify_daemon(IpcMessage::ToggleService(enabled))
 }
 
 #[tauri::command]
@@ -283,4 +306,136 @@ pub fn pick_receive_folder() -> Result<Option<String>, String> {
     })
     .join()
     .map_err(|_| "Folder picker thread panicked".to_string())?
+}
+
+#[tauri::command]
+pub fn start_mobile_download_server() -> Result<(), String> {
+    try_notify_daemon(IpcMessage::StartMobileDownloadServer)
+}
+
+#[tauri::command]
+pub fn stop_mobile_download_server() -> Result<(), String> {
+    notify_daemon(IpcMessage::StopMobileDownloadServer);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_mobile_download_state() -> Result<MobileDownloadUiState, String> {
+    let path = local_state_dir().join("mobile_download_state.json");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(parsed) = serde_json::from_str::<MobileDownloadUiState>(&raw) {
+            if parsed.active && parsed.expires_at_unix > 0 {
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if now_unix >= parsed.expires_at_unix {
+                    let _ = std::fs::remove_file(&path);
+                    return Ok(MobileDownloadUiState {
+                        available: parsed.available,
+                        ..Default::default()
+                    });
+                }
+            }
+            return Ok(parsed);
+        }
+    }
+    Ok(MobileDownloadUiState {
+        available: false,
+        ..Default::default()
+    })
+}
+
+#[tauri::command]
+pub fn start_mobile_pairing() -> Result<(), String> {
+    let st = SettingsStore::default().load();
+    if st.paired_devices.len() >= 2 {
+        return Err("Maximum 2 mobile devices can be paired. Unpair an existing device first.".into());
+    }
+    try_notify_daemon(IpcMessage::StartMobilePairing)
+}
+
+#[tauri::command]
+pub fn consume_requested_tab() -> Option<i32> {
+    let path = local_state_dir().join("requested_tab.txt");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    raw.trim().parse::<i32>().ok()
+}
+
+#[tauri::command]
+pub fn stop_mobile_pairing() -> Result<(), String> {
+    notify_daemon(IpcMessage::StopMobilePairing);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_mobile_pairing_state() -> Result<MobilePairingUiState, String> {
+    let path = local_state_dir().join("pairing_state.json");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(mut parsed) = serde_json::from_str::<MobilePairingUiState>(&raw) {
+            if parsed.active && parsed.expires_at_unix > 0 {
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if now_unix >= parsed.expires_at_unix {
+                    let _ = std::fs::remove_file(&path);
+                    notify_daemon(IpcMessage::StopMobilePairing);
+                    return Ok(MobilePairingUiState::default());
+                }
+                parsed.expires_in_secs = parsed.expires_at_unix - now_unix;
+            }
+            return Ok(parsed);
+        }
+    }
+    Ok(MobilePairingUiState::default())
+}
+
+#[tauri::command]
+pub fn get_mobile_presence() -> Result<Vec<String>, String> {
+    let path = local_state_dir().join("mobile_presence.json");
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
+            return Ok(parsed);
+        }
+    }
+    Ok(Vec::new())
+}
+
+#[tauri::command]
+pub fn unpair_mobile_device(device_id: String) -> Result<(), String> {
+    let store = SettingsStore::default();
+    store
+        .update(|st| {
+            st.paired_devices.retain(|d| d.device_id != device_id);
+        })
+        .map_err(|e| e.to_string())?;
+    notify_daemon(IpcMessage::UnpairMobileDevice(device_id));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn rename_mobile_device(device_id: String, new_name: String) -> Result<(), String> {
+    let trimmed = new_name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Device name cannot be empty".to_string());
+    }
+    let store = SettingsStore::default();
+    store
+        .update(|st| {
+            for d in &mut st.paired_devices {
+                if d.device_id == device_id {
+                    d.device_name = trimmed.clone();
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    notify_daemon(IpcMessage::RenameMobileDevice(device_id, trimmed));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_paired_devices() -> Vec<crate::store::PairedDeviceRecord> {
+    SettingsStore::default().load().paired_devices
 }

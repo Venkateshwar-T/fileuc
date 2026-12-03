@@ -20,7 +20,7 @@ env:
 
 jobs:
   build-release:
-    name: Build & Release 1-Click Installer
+    name: Build Android APK & Windows 1-Click Installer
     runs-on: windows-latest
 
     steps:
@@ -34,13 +34,99 @@ jobs:
           cache: 'npm'
           cache-dependency-path: crates/fileuc-settings/ui/package-lock.json
 
-      - name: Setup Rust MSVC Toolchain
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+          cache-dependency-path: |
+            mobile/android/gradle/**
+            mobile/android/**/build.gradle*
+            mobile/android/settings.gradle.kts
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27 & SDK Platform 35
+        shell: pwsh
+        run: |
+          $ndkVersion = "27.2.12479018"
+          & "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat" "ndk;$ndkVersion" "platforms;android-35" "build-tools;35.0.0"
+          $ndkRoot = "$env:ANDROID_HOME\ndk\$ndkVersion"
+          if (-not (Test-Path $ndkRoot)) {
+            throw "Android NDK not found at $ndkRoot"
+          }
+          "ANDROID_NDK_HOME=$ndkRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup Rust Toolchains (MSVC + Android ARM64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc, aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
 
       - name: Setup Rust Cache
         uses: Swatinem/rust-cache@v2
+
+      - name: Build Android Native Core & UniFFI Kotlin Bindings
+        shell: pwsh
+        run: |
+          cargo ndk -t arm64-v8a -o mobile/android/app/src/main/jniLibs build --release -p fileuc-mobile-core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $soPath = "mobile/android/app/src/main/jniLibs/arm64-v8a/libfileuc_mobile_core.so"
+          if (-not (Test-Path $soPath)) {
+            throw "Missing compiled native library at $soPath"
+          }
+          cargo run --release -p fileuc-mobile-core --features bindgen-cli --bin uniffi-bindgen -- `
+            generate --library $soPath --language kotlin --out-dir mobile/android/app/src/main/kotlin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test, Lint & Build Signed Android Release APK
+        shell: pwsh
+        env:
+          FILEUC_ANDROID_KEYSTORE_BASE64: ${{ secrets.FILEUC_ANDROID_KEYSTORE_BASE64 }}
+          FILEUC_KEYSTORE_PASSWORD: ${{ secrets.FILEUC_KEYSTORE_PASSWORD }}
+          FILEUC_KEY_ALIAS: ${{ secrets.FILEUC_KEY_ALIAS }}
+          FILEUC_KEY_PASSWORD: ${{ secrets.FILEUC_KEY_PASSWORD }}
+        run: |
+          foreach ($name in @("FILEUC_ANDROID_KEYSTORE_BASE64", "FILEUC_KEYSTORE_PASSWORD", "FILEUC_KEY_ALIAS", "FILEUC_KEY_PASSWORD")) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Missing required release secret: $name"
+            }
+          }
+
+          $keystoreFile = Join-Path $env:RUNNER_TEMP "fileuc-release.jks"
+          $keystoreBytes = [Convert]::FromBase64String($env:FILEUC_ANDROID_KEYSTORE_BASE64.Trim())
+          [IO.File]::WriteAllBytes($keystoreFile, $keystoreBytes)
+          $env:FILEUC_KEYSTORE_PATH = $keystoreFile
+
+          Push-Location mobile/android
+          try {
+            .\gradlew.bat testDebugUnitTest lintDebug assembleRelease --no-daemon
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+          $apkPath = "mobile/android/app/build/outputs/apk/release/app-release.apk"
+          if (-not (Test-Path $apkPath) -or (Get-Item $apkPath).Length -lt 1MB) {
+            throw "Signed release APK missing or invalid at $apkPath"
+          }
+          New-Item -ItemType Directory -Force -Path "target" | Out-Null
+          Copy-Item $apkPath -Destination "target/FileUC-Mobile.apk" -Force
+
+      - name: Cleanup Temporary Signing Keystore
+        if: always()
+        shell: pwsh
+        run: |
+          $keystoreFile = Join-Path $env:RUNNER_TEMP "fileuc-release.jks"
+          if (Test-Path $keystoreFile) {
+            Remove-Item $keystoreFile -Force
+          }
 
       - name: Build Svelte Frontend
         shell: pwsh
@@ -58,11 +144,14 @@ jobs:
           Remove-Item -Path "pdfium-win-x64.tgz" -Force
           Remove-Item -Path "bin" -Recurse -Force
 
-      - name: Build Release Binary (MSVC)
+      - name: Build Release Binary (MSVC with Bundled APK)
         shell: pwsh
         run: |
+          $apkAbs = (Resolve-Path "mobile/android/app/build/outputs/apk/release/app-release.apk").Path
+          $env:FILEUC_BUNDLED_APK = $apkAbs
           cargo build --release --target x86_64-pc-windows-msvc --bin fileuc
-          New-Item -ItemType Directory -Force -Path "target/release"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path "target/release" | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/fileuc.exe" -Destination "target/release/fileuc.exe" -Force
 
       - name: Setup NSIS
@@ -97,3 +186,4 @@ jobs:
           generate_release_notes: true
           files: |
             target/FileUC-Setup.exe
+            target/FileUC-Mobile.apk

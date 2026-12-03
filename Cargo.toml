@@ -6,6 +6,7 @@ members = [
     "crates/fileuc-hud",
     "crates/fileuc-convert",
     "crates/fileuc-settings",
+    "crates/fileuc-mobile-core",
 ]
 resolver = "2"
 

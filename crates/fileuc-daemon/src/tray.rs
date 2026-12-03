@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
@@ -6,8 +7,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
+    Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -24,20 +25,25 @@ pub const TRAY_CMD_SETTINGS: u32 = 1;
 pub const TRAY_CMD_TOGGLE_SERVICE: u32 = 2;
 pub const TRAY_CMD_EXIT: u32 = 3;
 pub const TRAY_CMD_RECEIVE: u32 = 4;
+pub const TRAY_CMD_SEND: u32 = 5;
 
 pub const NIN_SELECT: u32 = WM_USER + 0;
 pub const NIN_KEYSELECT: u32 = WM_USER + 1;
+pub const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     OpenSettings,
+    OpenPreferences,
     ReceiveFiles,
+    SendFiles,
     ToggleService,
     Exit,
 }
 
 static TRAY_EVENT_TX: Mutex<Option<Sender<TrayEvent>>> = Mutex::new(None);
 static LAST_OPEN: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST_NOTIF_FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SERVICE_ENABLED: AtomicBool = AtomicBool::new(true);
 
 const TRAY_WINDOW_CLASS: PCWSTR = w!("FileUC_TrayWindow");
@@ -50,6 +56,15 @@ unsafe extern "system" fn tray_wnd_proc(
 ) -> LRESULT {
     if msg == WM_TRAY_CALLBACK {
         let event = (lparam.0 & 0xFFFF) as u32;
+
+        if event == NIN_BALLOONUSERCLICK {
+            if let Ok(guard) = LAST_NOTIF_FOLDER.lock() {
+                if let Some(ref folder) = *guard {
+                    let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
+                }
+            }
+            return LRESULT(0);
+        }
 
         // Handle left clicks, double clicks, and keyboard activation
         if event == WM_LBUTTONDOWN
@@ -91,7 +106,7 @@ unsafe extern "system" fn tray_wnd_proc(
                         let _ = AllowSetForegroundWindow(0xFFFFFFFF);
                         if let Ok(guard) = TRAY_EVENT_TX.lock() {
                             if let Some(ref tx) = *guard {
-                                let _ = tx.send(TrayEvent::OpenSettings);
+                                let _ = tx.send(TrayEvent::OpenPreferences);
                             }
                         }
                     }
@@ -99,6 +114,13 @@ unsafe extern "system" fn tray_wnd_proc(
                         if let Ok(guard) = TRAY_EVENT_TX.lock() {
                             if let Some(ref tx) = *guard {
                                 let _ = tx.send(TrayEvent::ReceiveFiles);
+                            }
+                        }
+                    }
+                    TRAY_CMD_SEND => {
+                        if let Ok(guard) = TRAY_EVENT_TX.lock() {
+                            if let Some(ref tx) = *guard {
+                                let _ = tx.send(TrayEvent::SendFiles);
                             }
                         }
                     }
@@ -130,6 +152,7 @@ pub unsafe fn show_tray_menu(hwnd: HWND) -> Option<u32> {
     let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_SETTINGS as usize, w!("Preferences..."));
     let _ = SetMenuDefaultItem(hmenu, TRAY_CMD_SETTINGS, 0);
     let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_RECEIVE as usize, w!("Receive from Phone"));
+    let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_SEND as usize, w!("Send Files..."));
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
     let is_enabled = SERVICE_ENABLED.load(Ordering::SeqCst);
@@ -307,6 +330,25 @@ impl TrayIcon {
                 self.nid.szTip[i] = c;
             }
             self.nid.uFlags = NIF_TIP;
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.nid);
+        }
+    }
+
+    pub fn show_notification(&mut self, title: &str, body: &str, open_folder: Option<PathBuf>) {
+        if let Ok(mut guard) = LAST_NOTIF_FOLDER.lock() {
+            *guard = open_folder;
+        }
+        unsafe {
+            self.nid.szInfoTitle = [0; 64];
+            for (i, c) in title.encode_utf16().enumerate().take(self.nid.szInfoTitle.len() - 1) {
+                self.nid.szInfoTitle[i] = c;
+            }
+            self.nid.szInfo = [0; 256];
+            for (i, c) in body.encode_utf16().enumerate().take(self.nid.szInfo.len() - 1) {
+                self.nid.szInfo[i] = c;
+            }
+            self.nid.dwInfoFlags = NIIF_INFO;
+            self.nid.uFlags = NIF_INFO;
             let _ = Shell_NotifyIconW(NIM_MODIFY, &self.nid);
         }
     }

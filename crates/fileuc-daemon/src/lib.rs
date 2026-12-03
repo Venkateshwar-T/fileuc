@@ -1,4 +1,4 @@
-pub mod autostart;
+pub mod apk_server;
 pub mod clipboard;
 pub mod cloudflared;
 pub mod context_menu;
@@ -8,10 +8,10 @@ pub mod explorer;
 pub mod file_picker;
 pub mod ipc;
 pub mod order_tracker;
-pub mod pinggy;
 pub mod receive_server;
 pub mod single_instance;
 pub mod share_server;
+pub mod sync_server;
 pub mod tray;
 pub mod wifi;
 pub mod qr_export;

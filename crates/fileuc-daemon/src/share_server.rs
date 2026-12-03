@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -122,6 +122,8 @@ pub fn generate_token() -> String {
         fn RtlGenRandom(buffer: *mut u8, length: u32) -> u8;
     }
 
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+
     let mut bytes = [0u8; 16];
     let success = unsafe { RtlGenRandom(bytes.as_mut_ptr(), bytes.len() as u32) };
     if success != 0 {
@@ -131,19 +133,22 @@ pub fn generate_token() -> String {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        format!("{:032x}", now ^ 0x5a5a_a5a5_c3c3_3c3c_5a5a_a5a5_c3c3_3c3c)
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+        let pid = std::process::id() as u128;
+        let mixed = now ^ (seq << 64) ^ (pid << 32) ^ 0x5a5a_a5a5_c3c3_3c3c_5a5a_a5a5_c3c3_3c3c;
+        format!("{:032x}", mixed)
     }
 }
 
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
+    let max_len = ab.len().max(bb.len());
+    let mut diff = ab.len() ^ bb.len();
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
     }
     diff == 0
 }
@@ -269,8 +274,11 @@ fn start_server_with_payload(
                 Ok((mut stream, _)) => {
                     const MAX_CONCURRENT_CLIENTS: usize = 8;
                     if active_connections.load(Ordering::Relaxed) >= MAX_CONCURRENT_CLIENTS {
-                        let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nConnection: close\r\n\r\nServer Busy");
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 11\r\nConnection: close\r\n\r\nServer Busy");
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                         continue;
                     }
 
@@ -371,29 +379,51 @@ fn percent_encode_rfc5987(input: &str) -> String {
     out
 }
 
-fn parse_byte_range(spec: &str, file_size: u64) -> Option<(u64, u64)> {
+pub(crate) fn parse_byte_range(spec: &str, file_size: u64) -> Option<(u64, u64)> {
     if file_size == 0 {
         return None;
     }
-    let clean = spec.trim().trim_start_matches("bytes=").trim();
-    if clean.starts_with('-') {
-        let suffix = clean.trim_start_matches('-').parse::<u64>().ok()?;
-        let start = file_size.saturating_sub(suffix);
-        let end = file_size.saturating_sub(1);
-        Some((start, end))
-    } else {
-        let parts: Vec<&str> = clean.split('-').collect();
-        if parts.is_empty() {
+    let clean = spec.trim();
+    let clean = clean
+        .strip_prefix("bytes=")
+        .or_else(|| {
+            if clean.len() >= 6 && clean[..6].eq_ignore_ascii_case("bytes=") {
+                Some(&clean[6..])
+            } else {
+                None
+            }
+        })
+        .unwrap_or(clean)
+        .trim();
+
+    let (first, second) = clean.split_once('-')?;
+    if second.contains('-') {
+        return None;
+    }
+    let first = first.trim();
+    let second = second.trim();
+
+    if first.is_empty() {
+        let suffix = second.parse::<u64>().ok()?;
+        if suffix == 0 {
             return None;
         }
-        let start = parts[0].trim().parse::<u64>().ok()?;
+        let start = file_size.saturating_sub(suffix);
+        let end = file_size.saturating_sub(1);
+        if start <= end {
+            Some((start, end))
+        } else {
+            None
+        }
+    } else {
+        let start = first.parse::<u64>().ok()?;
         if start >= file_size {
             return None;
         }
-        let end = if parts.len() > 1 && !parts[1].trim().is_empty() {
-            parts[1].trim().parse::<u64>().ok()?.min(file_size.saturating_sub(1))
-        } else {
+        let end = if second.is_empty() {
             file_size.saturating_sub(1)
+        } else {
+            second.parse::<u64>().ok()?.min(file_size.saturating_sub(1))
         };
         if start <= end {
             Some((start, end))
@@ -413,39 +443,14 @@ fn handle_client(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
 
-    let Ok(cloned) = stream.try_clone() else {
+    let Some((request_line, headers, _leftover)) = crate::receive_server::read_http_head(stream)
+    else {
         return;
     };
-    let _ = cloned.set_nonblocking(false);
-    let mut reader = BufReader::new(cloned);
-    let mut request_line = String::new();
 
-    // Enforce 4KB max request line to eliminate Slowloris and memory amplification attacks
-    let mut limited = reader.by_ref().take(4096);
-    if limited.read_line(&mut request_line).is_err() || request_line.is_empty() {
-        return;
-    }
-
-    // Read remaining headers until blank line (capped at 64 headers)
-    let mut range_header: Option<String> = None;
-    let mut header_lines_count = 0;
-    let mut header_line = String::new();
-    while let Ok(n) = reader.by_ref().take(4096).read_line(&mut header_line) {
-        if n == 0 || header_line == "\r\n" || header_line == "\n" {
-            break;
-        }
-        let trimmed = header_line.trim();
-        if trimmed.to_ascii_lowercase().starts_with("range:") {
-            if let Some(eq_idx) = trimmed.find('=') {
-                range_header = Some(trimmed[eq_idx + 1..].trim().to_string());
-            }
-        }
-        header_lines_count += 1;
-        if header_lines_count > 64 {
-            return;
-        }
-        header_line.clear();
-    }
+    let range_header = headers.get("range").and_then(|val| {
+        val.find('=').map(|idx| val[idx + 1..].trim().to_string())
+    });
 
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -460,16 +465,14 @@ fn handle_client(
         let no_content = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(no_content.as_bytes());
         let _ = stream.flush();
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         return;
     }
 
-    let is_share_page = clean_path == "/s"
-        || clean_path.is_empty()
-        || clean_path
-            .strip_prefix("/s/")
-            .map(|t| constant_time_eq(t, token))
-            .unwrap_or(false);
+    let is_share_page = clean_path
+        .strip_prefix("/s/")
+        .map(|t| constant_time_eq(t, token))
+        .unwrap_or(false);
 
     if (method == "GET" || method == "HEAD") && is_share_page {
         let _ = tx.send(ShareServerEvent::ClientConnected);
@@ -485,16 +488,19 @@ fn handle_client(
                 is_link,
             } => generate_text_share_html(display_name, content, *is_link, token),
         };
-        let response = format!(
+        let header = format!(
             "HTTP/1.1 200 OK\r\n\
             Content-Type: text/html; charset=utf-8\r\n\
             Content-Length: {}\r\n\
+            X-Content-Type-Options: nosniff\r\n\
+            Content-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n\
             Connection: close\r\n\
-            Cache-Control: no-cache, no-store\r\n\r\n{}",
-            html.len(),
-            if method == "GET" { &html } else { "" }
+            Cache-Control: no-cache, no-store\r\n\r\n",
+            html.len()
         );
-        let _ = stream.write_all(response.as_bytes());
+        if stream.write_all(header.as_bytes()).is_ok() && method == "GET" {
+            let _ = stream.write_all(html.as_bytes());
+        }
         let _ = stream.flush();
     } else if (method == "GET" || method == "HEAD")
         && clean_path
@@ -531,6 +537,7 @@ fn handle_client(
                         "HTTP/1.1 206 Partial Content\r\n\
                         Content-Type: application/octet-stream\r\n\
                         Content-Disposition: attachment; filename=\"{}\"; filename*=UTF-8''{}\r\n\
+                        X-Content-Type-Options: nosniff\r\n\
                         Accept-Ranges: bytes\r\n\
                         Content-Range: bytes {}-{}/{}\r\n\
                         Content-Length: {}\r\n\
@@ -540,12 +547,16 @@ fn handle_client(
                     );
                     if stream.write_all(header.as_bytes()).is_ok() && method == "GET" {
                         if let Ok(mut file) = File::open(target_path) {
-                            let _ = file.seek(SeekFrom::Start(start));
-                            let mut take_stream = file.take(content_length);
-                            let _ = std::io::copy(&mut take_stream, stream);
-                            let _ = stream.flush();
-                            if end + 1 >= file_size {
-                                let _ = tx.send(ShareServerEvent::DownloadFinished);
+                            if file.seek(SeekFrom::Start(start)).is_ok() {
+                                let mut take_stream = file.take(content_length);
+                                if let Ok(copied) = std::io::copy(&mut take_stream, stream) {
+                                    if stream.flush().is_ok()
+                                        && copied == content_length
+                                        && end + 1 >= file_size
+                                    {
+                                        let _ = tx.send(ShareServerEvent::DownloadFinished);
+                                    }
+                                }
                             }
                         }
                     }
@@ -560,11 +571,12 @@ fn handle_client(
                     let _ = stream.write_all(err_resp.as_bytes());
                     let _ = stream.flush();
                 }
-            } else if let Ok(mut file) = File::open(target_path) {
+            } else if let Ok(file) = File::open(target_path) {
                 let header = format!(
                     "HTTP/1.1 200 OK\r\n\
                     Content-Type: application/octet-stream\r\n\
                     Content-Disposition: attachment; filename=\"{}\"; filename*=UTF-8''{}\r\n\
+                    X-Content-Type-Options: nosniff\r\n\
                     Accept-Ranges: bytes\r\n\
                     Content-Length: {}\r\n\
                     Connection: close\r\n\
@@ -572,9 +584,12 @@ fn handle_client(
                     ascii_fallback, rfc5987_filename, file_size
                 );
                 if stream.write_all(header.as_bytes()).is_ok() && method == "GET" {
-                    let _ = std::io::copy(&mut file, stream);
-                    let _ = stream.flush();
-                    let _ = tx.send(ShareServerEvent::DownloadFinished);
+                    let mut limited = file.take(file_size);
+                    if let Ok(copied) = std::io::copy(&mut limited, stream) {
+                        if stream.flush().is_ok() && copied == file_size {
+                            let _ = tx.send(ShareServerEvent::DownloadFinished);
+                        }
+                    }
                 }
             } else {
                 let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -586,6 +601,58 @@ fn handle_client(
             let _ = stream.write_all(not_found.as_bytes());
             let _ = stream.flush();
         }
+    } else if (method == "GET" || method == "HEAD")
+        && clean_path
+            .strip_prefix("/api/info/")
+            .map(|t| constant_time_eq(t, token))
+            .unwrap_or(false)
+    {
+        let _ = tx.send(ShareServerEvent::ClientConnected);
+        let json = match payload {
+            SharePayload::File {
+                display_name,
+                file_size,
+                ..
+            } => serde_json::json!({
+                "kind": "file",
+                "name": display_name,
+                "size": *file_size,
+                "download_path": format!("/d/{}/{}", token, percent_encode_rfc5987(display_name)),
+                "notify_path": format!("/api/notify/{}", token),
+            })
+            .to_string(),
+            SharePayload::Text {
+                content,
+                display_name,
+                is_link,
+            } => serde_json::json!({
+                "kind": "text",
+                "title": display_name,
+                "text": content.as_str(),
+                "is_link": *is_link,
+                "notify_path": format!("/api/notify/{}", token),
+            })
+            .to_string(),
+        };
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nCache-Control: no-cache, no-store\r\nConnection: close\r\n\r\n",
+            json.len()
+        );
+        if stream.write_all(header.as_bytes()).is_ok() && method == "GET" {
+            let _ = stream.write_all(json.as_bytes());
+        }
+        let _ = stream.flush();
+    } else if clean_path.is_empty()
+        || clean_path == "/s"
+        || clean_path.starts_with("/s/")
+        || clean_path == "/d"
+        || clean_path.starts_with("/d/")
+        || clean_path == "/api/info"
+        || clean_path.starts_with("/api/info/")
+    {
+        let forbidden = "HTTP/1.1 403 Forbidden\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(forbidden.as_bytes());
+        let _ = stream.flush();
     } else if method == "POST"
         && clean_path
             .strip_prefix("/api/notify/")
@@ -598,22 +665,26 @@ fn handle_client(
         }
         let json = "{\"status\":\"ok\"}";
         let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             json.len(),
             json
         );
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
+    } else if clean_path == "/api/notify" || clean_path.starts_with("/api/notify/") {
+        let forbidden = "HTTP/1.1 403 Forbidden\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(forbidden.as_bytes());
+        let _ = stream.flush();
     } else {
-        let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let not_found = "HTTP/1.1 404 Not Found\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(not_found.as_bytes());
         let _ = stream.flush();
     }
 
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
-fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{} B", bytes)
     } else if bytes < 1024 * 1024 {
@@ -1042,6 +1113,52 @@ mod tests {
         assert_eq!(ev2, ShareServerEvent::DownloadStarted);
         assert_eq!(ev3, ShareServerEvent::DownloadFinished);
 
+        // 3. GET /api/info returns structured JSON; wrong token returns 403
+        let mut s_info = TcpStream::connect(&addr).unwrap();
+        let info_req = format!("GET /api/info/{} HTTP/1.1\r\nHost: localhost\r\n\r\n", handle.token);
+        s_info.write_all(info_req.as_bytes()).unwrap();
+        let mut info_resp = String::new();
+        s_info.read_to_string(&mut info_resp).unwrap();
+        assert!(info_resp.starts_with("HTTP/1.1 200 OK"));
+        let (_, json_body) = info_resp.split_once("\r\n\r\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(json_body).unwrap();
+        assert_eq!(parsed["kind"], "text");
+        assert_eq!(parsed["text"], "Hello <script> & link");
+        assert_eq!(parsed["is_link"], false);
+
+        let mut s_bad = TcpStream::connect(&addr).unwrap();
+        s_bad
+            .write_all(b"GET /api/info/wrongtoken HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut bad_resp = String::new();
+        s_bad.read_to_string(&mut bad_resp).unwrap();
+        assert!(bad_resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // Unauthenticated GET / and GET /s must also return 403 Forbidden
+        let mut s_root = TcpStream::connect(&addr).unwrap();
+        s_root.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut root_resp = String::new();
+        s_root.read_to_string(&mut root_resp).unwrap();
+        assert!(root_resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+        let mut s_bare = TcpStream::connect(&addr).unwrap();
+        s_bare.write_all(b"GET /s HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut bare_resp = String::new();
+        s_bare.read_to_string(&mut bare_resp).unwrap();
+        assert!(bare_resp.starts_with("HTTP/1.1 403 Forbidden"));
+
         handle.stop();
+    }
+
+    #[test]
+    fn test_parse_byte_range_edge_cases() {
+        assert_eq!(parse_byte_range("bytes=-0", 100), None);
+        assert_eq!(parse_byte_range("bytes=--5", 100), None);
+        assert_eq!(parse_byte_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_byte_range("bytes=95-", 100), Some((95, 99)));
+        assert_eq!(parse_byte_range("bytes=100-", 100), None);
+        assert_eq!(parse_byte_range("bytes=10-5", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-0", 0), None);
     }
 }

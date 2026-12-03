@@ -45,6 +45,25 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 "#;
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(has_bundled_apk)");
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let apk_path = env::var("FILEUC_BUNDLED_APK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            manifest_dir.join("../../mobile/android/app/build/outputs/apk/release/app-release.apk")
+        });
+    println!("cargo::rerun-if-changed={}", apk_path.display());
+    if apk_path.is_file() {
+        let resolved = apk_path.canonicalize().unwrap_or(apk_path);
+        let resolved_str = resolved
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        println!("cargo::rustc-cfg=has_bundled_apk");
+        println!("cargo::rustc-env=FILEUC_BUNDLED_APK_PATH={resolved_str}");
+    }
+
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 

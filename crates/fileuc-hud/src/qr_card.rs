@@ -3,17 +3,18 @@
 //! Supports switchable [LOCAL | INTERNET] tabs with automatic secure internet tunneling.
 
 use crate::card_common::{
-    draw_card_body, draw_card_shadow, draw_close_button, draw_segmented_tabs,
-    push_rounded_rect,
+    draw_card_body, draw_card_shadow, draw_close_button, draw_qr_matrix, draw_segmented_tabs,
+    push_rounded_rect, QrPixmapCache,
 };
 use crate::font::FontContext;
 use crate::qr_encode::QrCode;
 use crate::spring::Spring;
 use crate::theme::Theme;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Instant;
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,13 @@ pub enum QrShareStatus {
 pub enum QrShareTab {
     Local,
     Internet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrPairedDeviceBtn {
+    pub device_id: String,
+    pub device_name: String,
+    pub is_online: bool,
 }
 
 pub struct QrCardState {
@@ -66,7 +74,10 @@ pub struct QrCardState {
     pub is_close_hovered: bool,
     pub is_copy_hovered: bool,
     pub copy_feedback_timer: Option<Instant>,
+    pub paired_buttons: Vec<QrPairedDeviceBtn>,
+    pub hovered_device_idx: Option<usize>,
     pub dpi_scale: f32,
+    qr_cache: Mutex<Option<QrPixmapCache>>,
 }
 
 impl QrCardState {
@@ -124,8 +135,42 @@ impl QrCardState {
             is_close_hovered: false,
             is_copy_hovered: false,
             copy_feedback_timer: None,
+            paired_buttons: Vec::new(),
+            hovered_device_idx: None,
             dpi_scale: if dpi_scale <= 0.0 { 1.0 } else { dpi_scale },
+            qr_cache: Mutex::new(None),
         })
+    }
+
+    pub fn set_paired_buttons(&mut self, buttons: Vec<QrPairedDeviceBtn>) {
+        if self.mode == QrCardMode::ReceiveFromPhone {
+            self.paired_buttons.clear();
+            self.hovered_device_idx = None;
+            return;
+        }
+        self.paired_buttons = buttons;
+        if let Some(idx) = self.hovered_device_idx {
+            if idx >= self.paired_buttons.len() || !self.paired_buttons[idx].is_online {
+                self.hovered_device_idx = None;
+            }
+        }
+    }
+
+    fn visible_device_button_count(&self) -> usize {
+        if self.mode == QrCardMode::ReceiveFromPhone || self.is_open_folder_active() {
+            0
+        } else {
+            self.paired_buttons.len().min(2)
+        }
+    }
+
+    pub fn card_height_dip(&self) -> f32 {
+        let count = self.visible_device_button_count();
+        if count == 0 {
+            400.0
+        } else {
+            396.0 + (count as f32) * 38.0
+        }
     }
 
     pub fn switch_tab(&mut self, tab: QrShareTab) {
@@ -256,13 +301,8 @@ impl QrCardState {
         if self.status == QrShareStatus::Success && self.badge_spring.tick(dt) {
             animating = true;
         }
-        if self.is_connecting_tunnel {
-            animating = true;
-        }
         if let Some(t) = self.copy_feedback_timer {
-            if t.elapsed().as_secs_f32() < 2.0 {
-                animating = true;
-            } else {
+            if t.elapsed().as_secs_f32() >= 2.0 {
                 self.copy_feedback_timer = None;
                 animating = true;
             }
@@ -272,7 +312,7 @@ impl QrCardState {
 
     pub fn card_bounds(&self, cx: f32, cy: f32) -> (f32, f32, f32, f32) {
         let card_w = 290.0 * self.dpi_scale;
-        let card_h = 400.0 * self.dpi_scale;
+        let card_h = self.card_height_dip() * self.dpi_scale;
         let left = cx - card_w / 2.0;
         let top = cy - card_h / 2.0;
         (left, top, card_w, card_h)
@@ -281,10 +321,40 @@ impl QrCardState {
     pub fn scaled_card_bounds(&self, cx: f32, cy: f32) -> (f32, f32, f32, f32) {
         let scale = if self.pop_in.value() > 0.0 { self.pop_in.value() } else { 1.0 };
         let card_w = 290.0 * self.dpi_scale * scale;
-        let card_h = 400.0 * self.dpi_scale * scale;
+        let card_h = self.card_height_dip() * self.dpi_scale * scale;
         let left = cx - card_w / 2.0;
         let top = cy - card_h / 2.0;
         (left, top, card_w, card_h)
+    }
+
+    /// Computes `(left, top, width, height)` for paired device push button `idx` cleanly below `Copy Link`.
+    pub fn device_btn_rect(&self, idx: usize, cx: f32, cy: f32, scale: f32) -> (f32, f32, f32, f32) {
+        let dpi = self.dpi_scale;
+        let (_, top, _, _) = self.scaled_card_bounds(cx, cy);
+        let first_btn_top = top + 372.0 * dpi * scale;
+        let btn_w = 210.0 * dpi * scale;
+        let btn_h = 30.0 * dpi * scale;
+        let step_y = 38.0 * dpi * scale;
+        let btn_left = cx - btn_w / 2.0;
+        let btn_top = first_btn_top + (idx as f32) * step_y;
+        (btn_left, btn_top, btn_w, btn_h)
+    }
+
+    pub fn hit_test_device_btn(&self, rel_x: f32, rel_y: f32, cx: f32, cy: f32) -> Option<usize> {
+        let count = self.visible_device_button_count();
+        if count == 0 {
+            return None;
+        }
+        let scale = if self.pop_in.value() > 0.0 { self.pop_in.value() } else { 1.0 };
+        let px = cx + rel_x;
+        let py = cy + rel_y;
+        for idx in 0..count {
+            let (l, t, w, h) = self.device_btn_rect(idx, cx, cy, scale);
+            if px >= l && px <= l + w && py >= t && py <= t + h {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     pub fn hit_test_close(&self, rel_x: f32, rel_y: f32, cx: f32, cy: f32) -> bool {
@@ -299,9 +369,12 @@ impl QrCardState {
     }
 
     pub fn hit_test_copy_btn(&self, rel_x: f32, rel_y: f32, cx: f32, cy: f32) -> bool {
-        let show_qr_pad = self.tab == QrShareTab::Local
-            || (self.tab == QrShareTab::Internet && self.is_cloudflared_installed && !self.is_connecting_tunnel && self.internet_url.is_some());
-        if !show_qr_pad {
+        let show_action_btn = self.tab == QrShareTab::Local
+            || (self.tab == QrShareTab::Internet
+                && self.is_cloudflared_installed
+                && (self.is_open_folder_active()
+                    || (!self.is_connecting_tunnel && self.internet_url.is_some())));
+        if !show_action_btn {
             return false;
         }
         let scale = if self.pop_in.value() > 0.0 { self.pop_in.value() } else { 1.0 };
@@ -422,7 +495,7 @@ pub fn render_qr_card(
     let dpi = state.dpi_scale;
 
     let base_w = 290.0 * dpi;
-    let base_h = 400.0 * dpi;
+    let base_h = state.card_height_dip() * dpi;
     let half_w = (base_w / 2.0) * scale;
     let half_h = (base_h / 2.0) * scale;
     let left = cx - half_w;
@@ -536,7 +609,7 @@ pub fn render_qr_card(
         if state.is_downloading {
             fonts.draw_text_centered(
                 pixmap,
-                "Downloading Cloudflare Tunnel...",
+                "Setting up Internet sharing...",
                 cx,
                 tabs_bottom + 48.0 * dpi * scale,
                 18.0 * dpi * scale,
@@ -599,7 +672,7 @@ pub fn render_qr_card(
             );
             fonts.draw_text_centered(
                 pixmap,
-                "Uses Cloudflare Tunnel for end-to-end HTTPS transfers",
+                "Sets up secure encrypted Internet transfers",
                 cx,
                 tabs_bottom + 70.0 * dpi * scale,
                 13.5 * dpi * scale,
@@ -686,33 +759,15 @@ pub fn render_qr_card(
             false,
         );
     } else {
-        let n = state.qr_matrix.len();
-        if n > 0 {
-            let quiet_modules = 4.0;
-            let total_modules = (n as f32) + quiet_modules * 2.0;
-            let module_size = pad_size / total_modules;
-            let pad_margin = quiet_modules * module_size;
-
-            let mut qr_pb = PathBuilder::new();
-            for r in 0..n {
-                for c in 0..n {
-                    if state.qr_matrix[r][c] {
-                        let mx = pad_left + pad_margin + (c as f32) * module_size;
-                        let my = pad_top + pad_margin + (r as f32) * module_size;
-                        if let Some(rect) = Rect::from_xywh(mx, my, module_size + 0.1, module_size + 0.1) {
-                            qr_pb.push_rect(rect);
-                        }
-                    }
-                }
-            }
-
-            if let Some(qr_path) = qr_pb.finish() {
-                let mut qr_paint = Paint::default();
-                qr_paint.set_color_rgba8(18, 18, 20, 255);
-                qr_paint.anti_alias = true;
-                pixmap.fill_path(&qr_path, &qr_paint, FillRule::Winding, Transform::identity(), None);
-            }
-        }
+        draw_qr_matrix(
+            pixmap,
+            &state.qr_cache,
+            &state.qr_matrix,
+            pad_left,
+            pad_top,
+            pad_size,
+            [18, 18, 20, 255],
+        );
     }
 
     // 8. Footer Status (only when QR code is visible)
@@ -991,6 +1046,99 @@ pub fn render_qr_card(
             }
         }
     }
+
+    // 10. Paired Mobile Direct-Push Buttons ("Send to <Phone Name>") below Copy Link
+    let device_btn_count = state.visible_device_button_count();
+    for idx in 0..device_btn_count {
+        let dev = &state.paired_buttons[idx];
+        let (btn_left, btn_top, btn_w, btn_h) = state.device_btn_rect(idx, cx, cy, scale);
+        let btn_r = 8.0 * dpi * scale;
+        let is_hovered = dev.is_online && state.hovered_device_idx == Some(idx);
+
+        let mut dev_pb = PathBuilder::new();
+        push_rounded_rect(&mut dev_pb, btn_left, btn_top, btn_w, btn_h, btn_r);
+        if let Some(dev_path) = dev_pb.finish() {
+            let mut fill_paint = Paint::default();
+            fill_paint.anti_alias = true;
+            if !dev.is_online {
+                if theme.is_dark {
+                    fill_paint.set_color_rgba8(28, 28, 32, 220);
+                } else {
+                    fill_paint.set_color_rgba8(244, 244, 247, 220);
+                }
+            } else if is_hovered {
+                fill_paint.set_color(theme.slice_hover_fill);
+            } else if theme.is_dark {
+                fill_paint.set_color_rgba8(112, 102, 224, 38);
+            } else {
+                fill_paint.set_color_rgba8(108, 99, 216, 26);
+            }
+            pixmap.fill_path(&dev_path, &fill_paint, FillRule::Winding, Transform::identity(), None);
+
+            let mut border_paint = Paint::default();
+            border_paint.anti_alias = true;
+            if !dev.is_online {
+                border_paint.set_color(theme.border_subtle);
+            } else if is_hovered {
+                border_paint.set_color(theme.slice_hover_border);
+            } else {
+                border_paint.set_color_rgba8(112, 102, 224, 150);
+            }
+            let stroke = Stroke {
+                width: 1.0 * dpi * scale,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&dev_path, &border_paint, &stroke, Transform::identity(), None);
+        }
+
+        let display_name = truncate_filename(&dev.device_name, 13);
+        let btn_text = if dev.is_online {
+            format!("Send to {display_name}")
+        } else {
+            format!("Send to {display_name} (Offline)")
+        };
+
+        let dot_r = 3.2 * dpi * scale;
+        let dot_gap = 6.0 * dpi * scale;
+        let font_sz = 12.5 * dpi * scale;
+        let txt_w = fonts.measure_text(&btn_text, font_sz, dev.is_online);
+        let group_w = dot_r * 2.0 + dot_gap + txt_w;
+        let group_left = (cx - group_w / 2.0).max(btn_left + 10.0 * dpi * scale);
+        let dot_cx = group_left + dot_r;
+        let label_cy = btn_top + btn_h / 2.0;
+
+        let mut dot_pb = PathBuilder::new();
+        dot_pb.push_circle(dot_cx, label_cy, dot_r);
+        if let Some(dot_path) = dot_pb.finish() {
+            let mut dot_paint = Paint::default();
+            dot_paint.anti_alias = true;
+            if dev.is_online {
+                dot_paint.set_color_rgba8(34, 197, 94, 255);
+            } else {
+                dot_paint.set_color_rgba8(130, 134, 145, 200);
+            }
+            pixmap.fill_path(&dot_path, &dot_paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        let text_color = if !dev.is_online {
+            theme.text_secondary
+        } else if is_hovered {
+            Color::WHITE
+        } else if theme.is_dark {
+            Color::from_rgba8(224, 221, 255, 255)
+        } else {
+            Color::from_rgba8(75, 65, 185, 255)
+        };
+        fonts.draw_text_left(
+            pixmap,
+            &btn_text,
+            dot_cx + dot_r + dot_gap,
+            label_cy,
+            font_sz,
+            text_color,
+            dev.is_online,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1103,5 +1251,56 @@ mod tests {
         .unwrap();
         assert_eq!(text_card.mode, QrCardMode::SendText);
         assert!(!text_card.is_open_folder_active());
+    }
+
+    #[test]
+    fn test_qr_card_paired_device_buttons_layout_and_hit_testing() {
+        let mut card = QrCardState::new("http://192.168.1.100:8080/share/abc", "demo.pdf", 2048, 1.0).unwrap();
+        for _ in 0..60 {
+            card.tick(1.0 / 60.0);
+        }
+        assert_eq!(card.card_height_dip(), 400.0);
+        assert_eq!(card.hit_test_device_btn(0.0, 180.0, 260.0, 260.0), None);
+
+        card.set_paired_buttons(vec![
+            QrPairedDeviceBtn {
+                device_id: "d1".into(),
+                device_name: "Pixel 8".into(),
+                is_online: true,
+            },
+            QrPairedDeviceBtn {
+                device_id: "d2".into(),
+                device_name: "Galaxy S24".into(),
+                is_online: false,
+            },
+        ]);
+        assert!(card.card_height_dip() > 460.0);
+
+        let cx = 260.0;
+        let cy = 260.0;
+        let scale = card.pop_in.value();
+        for idx in 0..2 {
+            let (l, t, w, h) = card.device_btn_rect(idx, cx, cy, scale);
+            let rel_x = (l + w / 2.0) - cx;
+            let rel_y = (t + h / 2.0) - cy;
+            assert_eq!(card.hit_test_device_btn(rel_x, rel_y, cx, cy), Some(idx));
+        }
+
+        // ReceiveFromPhone mode never displays paired send buttons
+        let mut recv = QrCardState::new_with_mode(
+            "http://192.168.1.50:9090/r/tok",
+            "Receive from Phone",
+            "Downloads",
+            QrCardMode::ReceiveFromPhone,
+            1.0,
+        )
+        .unwrap();
+        recv.set_paired_buttons(vec![QrPairedDeviceBtn {
+            device_id: "d1".into(),
+            device_name: "Pixel 8".into(),
+            is_online: true,
+        }]);
+        assert_eq!(recv.card_height_dip(), 400.0);
+        assert_eq!(recv.hit_test_device_btn(0.0, 180.0, 260.0, 260.0), None);
     }
 }
