@@ -33,9 +33,51 @@ pub fn excel_to_pdf(src: &Path, output: &Path) -> Result<(), ConvertError> {
         ));
     }
 
+    #[cfg(not(windows))]
+    {
+        excel_to_pdf_pure_rust(src, output)?;
+        guard.disarm();
+        return Ok(());
+    }
+
+    #[cfg(windows)]
     Err(ConvertError::EngineMissing(
         "Office & Document Processing Engine is not installed. Please open FileUC Settings -> Plugins to install it.".to_string(),
     ))
+}
+
+#[cfg(not(windows))]
+fn excel_to_pdf_pure_rust(src: &Path, output: &Path) -> Result<(), ConvertError> {
+    use calamine::{open_workbook_auto, Reader};
+    let mut wb = open_workbook_auto(src)
+        .map_err(|e| ConvertError::ConverterError(format!("Failed to open spreadsheet: {e}")))?;
+    let sheets = wb.sheet_names();
+    if sheets.is_empty() {
+        return Err(ConvertError::ConverterError("Spreadsheet contains no sheets".into()));
+    }
+    let mut html = String::from(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>body{font-family:sans-serif;font-size:11px;}h2{margin:14px 0 6px;}table{border-collapse:collapse;width:100%;margin-bottom:14px;}th,td{border:1px solid #cbd5e1;padding:4px 6px;text-align:left;word-break:break-word;}tr:nth-child(even){background:#f8fafc;}</style></head><body>",
+    );
+    for name in sheets {
+        if let Ok(range) = wb.worksheet_range(&name) {
+            html.push_str(&format!("<h2>{}</h2><table>", crate::text::escape_html(&name)));
+            for row in range.rows() {
+                html.push_str("<tr>");
+                for cell in row {
+                    let text = cell.to_string();
+                    html.push_str(&format!("<td>{}</td>", crate::text::escape_html(&text)));
+                }
+                html.push_str("</tr>");
+            }
+            html.push_str("</table>");
+        }
+    }
+    html.push_str("</body></html>");
+    let pdf_bytes = ironpages::html_to_pdf(&html)
+        .map_err(|e| ConvertError::ConverterError(format!("Spreadsheet PDF render error: {e}")))?;
+    std::fs::write(output, pdf_bytes)
+        .map_err(|e| ConvertError::IoError(format!("Failed to write PDF: {e}")))?;
+    Ok(())
 }
 
 pub fn pdf_to_excel(src: &Path, output: &Path) -> Result<(), ConvertError> {
@@ -59,9 +101,43 @@ pub fn pdf_to_excel(src: &Path, output: &Path) -> Result<(), ConvertError> {
         ));
     }
 
+    #[cfg(not(windows))]
+    {
+        pdf_to_excel_pure_rust(src, output)?;
+        guard.disarm();
+        return Ok(());
+    }
+
+    #[cfg(windows)]
     Err(ConvertError::EngineMissing(
         "Office & Document Processing Engine is not installed. Please open FileUC Settings -> Plugins to install it.".to_string(),
     ))
+}
+
+#[cfg(not(windows))]
+fn pdf_to_excel_pure_rust(src: &Path, output: &Path) -> Result<(), ConvertError> {
+    let lines = crate::pdf::extract_pdf_paragraphs(src)?;
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    let sheet = wb.add_worksheet();
+    for (row_idx, line) in lines.iter().enumerate() {
+        let cols: Vec<&str> = if line.contains('\t') {
+            line.split('\t').map(str::trim).collect()
+        } else if line.contains('|') {
+            line.split('|').map(str::trim).filter(|s| !s.is_empty()).collect()
+        } else {
+            line.split("  ").map(str::trim).filter(|s| !s.is_empty()).collect()
+        };
+        if cols.is_empty() {
+            let _ = sheet.write_string(row_idx as u32, 0, line);
+        } else {
+            for (col_idx, cell) in cols.iter().enumerate() {
+                let _ = sheet.write_string(row_idx as u32, col_idx as u16, *cell);
+            }
+        }
+    }
+    wb.save(output)
+        .map_err(|e| ConvertError::ConverterError(format!("Failed to write XLSX: {e}")))?;
+    Ok(())
 }
 
 fn try_excel_com_convert(src: &Path, output: &Path) -> Result<(), ConvertError> {

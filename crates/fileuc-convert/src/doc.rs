@@ -64,9 +64,71 @@ pub fn pdf_to_docx(src: &Path, output: &Path) -> Result<(), ConvertError> {
         ));
     }
 
+    #[cfg(not(windows))]
+    {
+        pdf_to_docx_pure_rust(src, output)?;
+        guard.disarm();
+        return Ok(());
+    }
+
+    #[cfg(windows)]
     Err(ConvertError::EngineMissing(
         "PDF to Word engine is not installed. Please open FileUC Settings -> Plugins to install it.".to_string(),
     ))
+}
+
+#[cfg(not(windows))]
+fn pdf_to_docx_pure_rust(src: &Path, output: &Path) -> Result<(), ConvertError> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let paragraphs = crate::pdf::extract_pdf_paragraphs(src)?;
+    let out_file = std::fs::File::create(output)
+        .map_err(|e| ConvertError::IoError(format!("Failed to create DOCX file: {e}")))?;
+    let mut zip = zip::ZipWriter::new(out_file);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+
+    let mut doc_xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+    );
+    for p in paragraphs {
+        doc_xml.push_str("<w:p><w:r><w:t xml:space=\"preserve\">");
+        doc_xml.push_str(&crate::text::escape_html(&p));
+        doc_xml.push_str("</w:t></w:r></w:p>");
+    }
+    doc_xml.push_str("<w:sectPr/></w:body></w:document>");
+
+    zip.start_file("[Content_Types].xml", opts)
+        .map_err(|e| ConvertError::ConverterError(e.to_string()))?;
+    zip.write_all(content_types.as_bytes())
+        .map_err(|e| ConvertError::IoError(e.to_string()))?;
+
+    zip.start_file("_rels/.rels", opts)
+        .map_err(|e| ConvertError::ConverterError(e.to_string()))?;
+    zip.write_all(rels.as_bytes())
+        .map_err(|e| ConvertError::IoError(e.to_string()))?;
+
+    zip.start_file("word/document.xml", opts)
+        .map_err(|e| ConvertError::ConverterError(e.to_string()))?;
+    zip.write_all(doc_xml.as_bytes())
+        .map_err(|e| ConvertError::IoError(e.to_string()))?;
+
+    zip.finish()
+        .map_err(|e| ConvertError::ConverterError(format!("Failed to finalize DOCX: {e}")))?;
+    Ok(())
 }
 
 fn run_pdf2docx_converter(python_exe: &Path, src: &Path, output: &Path) -> Result<(), ConvertError> {

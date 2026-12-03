@@ -1,6 +1,30 @@
 <resources>
     <string name="app_name">FileUC</string>
     <string name="share_sheet_label">Send to PC</string>
+    <string name="share_ops_sheet_label">Convert with FileUC</string>
     <string name="tile_label">Send via FileUC</string>
     <string name="share_shortcut_category">com.fileuc.mobile.category.SHARE_TARGET</string>
+    <string name="share_op_to_png">To PNG</string>
+    <string name="share_op_to_jpg">To JPG</string>
+    <string name="share_op_to_webp">To WebP</string>
+    <string name="share_op_to_pdf">To PDF</string>
+    <string name="share_op_resize">Resize</string>
+    <string name="share_op_strip_exif">Strip EXIF</string>
+    <string name="share_op_split_pdf">Split PDF</string>
+    <string name="share_op_merge_pdf">Merge PDF</string>
+    <string name="share_op_pdf_to_images">PDF to Images</string>
+    <string name="share_op_pdf_to_docx">PDF to DOCX</string>
+    <string name="share_op_compress_pdf">Compress PDF</string>
+    <string name="share_op_lock_pdf">Lock PDF</string>
+    <string name="share_op_compress">Compress</string>
+    <string name="share_op_compress_video">Compress Video</string>
+    <string name="share_op_video_to_gif">Video to GIF</string>
+    <string name="share_op_video_to_audio">Video to Audio</string>
+    <string name="share_op_to_m4a">To M4A</string>
+    <string name="share_op_to_wav">To WAV</string>
+    <string name="share_op_to_zip">To ZIP</string>
+    <string name="share_op_extract">Extract</string>
+    <string name="share_op_docx_to_pdf">DOCX to PDF</string>
+    <string name="share_op_pptx_to_pdf">PPTX to PDF</string>
+    <string name="share_op_excel_to_pdf">Excel to PDF</string>
 </resources>

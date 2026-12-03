@@ -1,4 +1,5 @@
 use fileuc_types::{ConvertError, ImageFormat};
+use resvg::{tiny_skia, usvg};
 use std::path::{Path, PathBuf};
 
 pub fn render_svg(

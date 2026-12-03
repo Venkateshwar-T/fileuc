@@ -1,7 +1,6 @@
 package com.fileuc.mobile
 
 import android.Manifest
-import android.app.DownloadManager
 import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -12,7 +11,6 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.DocumentsContract
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
@@ -68,7 +66,6 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -88,6 +85,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.work.Data
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import com.fileuc.mobile.fileops.FileOperationsTabContent
 import com.fileuc.mobile.network.InternetDropzoneClient
 import com.fileuc.mobile.network.LanNetworkState
 import com.fileuc.mobile.network.LanReachability
@@ -146,6 +144,7 @@ private data class UnreachablePromptState(
 class MainActivity : ComponentActivity() {
     private var systemUiModeState by mutableIntStateOf(0)
     private var themeModeState by mutableStateOf(AppThemeMode.SYSTEM)
+    private var openDownloadsSheetSignal by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val initialMode = ThemeStore.getMode(this)
@@ -180,7 +179,8 @@ class MainActivity : ComponentActivity() {
                     onThemeModeChange = { nextMode ->
                         ThemeStore.setMode(this@MainActivity, nextMode)
                         themeModeState = nextMode
-                    }
+                    },
+                    openDownloadsSheetSignal = openDownloadsSheetSignal
                 )
             }
         }
@@ -209,6 +209,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingDownloadIntent(intent: Intent?) {
+        if (intent?.action == ACTION_OPEN_DOWNLOADS_SHEET) {
+            intent.action = null
+            openDownloadsSheetSignal++
+            return
+        }
         if (intent?.action != DownloadWorker.ACTION_START_DOWNLOAD) return
         val notifId = intent.getIntExtra(ClipboardActionActivity.EXTRA_NOTIF_ID, -1)
         if (notifId != -1) {
@@ -249,7 +254,8 @@ private enum class AppDashboardTab {
 private fun MainDashboardScreen(
     syncManager: SyncClient,
     themeMode: AppThemeMode,
-    onThemeModeChange: (AppThemeMode) -> Unit
+    onThemeModeChange: (AppThemeMode) -> Unit,
+    openDownloadsSheetSignal: Int = 0
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -284,6 +290,12 @@ private fun MainDashboardScreen(
         mutableStateOf<Pair<ScannedQrAction.SharePortal, InternetDropzoneClient.SharePortalInfo>?>(null)
     }
     var activeHistoryFiles by remember { mutableStateOf<Pair<String, List<HistoryFileEntry>>?>(null) }
+    var showDownloadsFolderSheet by remember { mutableStateOf(false) }
+    LaunchedEffect(openDownloadsSheetSignal) {
+        if (openDownloadsSheetSignal > 0) {
+            showDownloadsFolderSheet = true
+        }
+    }
     var bgSyncEnabled by remember { mutableStateOf(true) }
     var statusNotifHidden by remember { mutableStateOf(false) }
     var renamingPc by remember { mutableStateOf<StoredPc?>(null) }
@@ -587,6 +599,10 @@ private fun MainDashboardScreen(
                 Spacer(Modifier.height(8.dp))
             }
         }
+    }
+
+    if (showDownloadsFolderSheet) {
+        DownloadsFolderModalSheet(onDismiss = { showDownloadsFolderSheet = false })
     }
 
     activeHistoryFiles?.let { (title, files) ->
@@ -1347,7 +1363,7 @@ private fun MainDashboardScreen(
                         ReceivedFolderCard(
                             onOpenFolder = {
                                 dismissInputFocus()
-                                openDownloadsFolder(context)
+                                showDownloadsFolderSheet = true
                             }
                         )
                     }
@@ -1355,7 +1371,7 @@ private fun MainDashboardScreen(
                     }
 
                     AppDashboardTab.FILE_OPS -> {
-                        FileOperationsTabContent()
+                        FileOperationsTabContent(lanState = lanState)
                     }
 
                     AppDashboardTab.HISTORY -> {
@@ -1363,9 +1379,16 @@ private fun MainDashboardScreen(
                             history = history,
                             onOpenItem = { h ->
                                 dismissInputFocus()
-                                openHistoryItem(context, h) { title, files ->
-                                    activeHistoryFiles = title to files
-                                }
+                                openHistoryItem(
+                                    context = context,
+                                    item = h,
+                                    onShowMultiFiles = { title, files ->
+                                        activeHistoryFiles = title to files
+                                    },
+                                    onOpenDownloadsSheet = {
+                                        showDownloadsFolderSheet = true
+                                    }
+                                )
                             },
                             onDeleteItem = { h ->
                                 dismissInputFocus()
@@ -1437,10 +1460,10 @@ private fun MainDashboardScreen(
                     ) {
                         Row(
                             modifier = Modifier
-                                .height(42.dp)
-                                .padding(horizontal = 14.dp),
+                                .height(48.dp)
+                                .padding(horizontal = 16.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
                                 painter = painterResource(id = R.drawable.ic_add),
@@ -2315,40 +2338,6 @@ fun enqueueUriUpload(
 }
 
 @Composable
-private fun FileOperationsTabContent() {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .statusBarsPadding()
-            .padding(24.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Icon(
-                painter = painterResource(id = R.drawable.ic_file_ops),
-                contentDescription = null,
-                tint = FileUCViolet,
-                modifier = Modifier.size(44.dp)
-            )
-            Text(
-                text = "File Operations",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = "Under development",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
-        }
-    }
-}
-
-@Composable
 private fun HistoryTabContent(
     history: List<TransferHistoryItem>,
     onOpenItem: (TransferHistoryItem) -> Unit,
@@ -2401,9 +2390,9 @@ private fun HistoryTabContent(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "ACTIVITY HISTORY",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    "Activity History",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold
                 )
                 if (history.isNotEmpty()) {
                     Text(
@@ -2533,9 +2522,9 @@ private fun SettingsTabContent(
     ) {
         item(key = "settings_header") {
             Text(
-                "APP SETTINGS",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                "App Settings",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
             )
         }
 
@@ -2715,33 +2704,7 @@ private fun parseHistoryFileEntries(item: TransferHistoryItem): List<HistoryFile
 }
 
 private fun openDownloadsFolder(context: Context) {
-    val fileUcFolderUri = runCatching {
-        DocumentsContract.buildDocumentUri(
-            "com.android.externalstorage.documents",
-            "primary:Download/FileUC"
-        )
-    }.getOrNull()
-
-    val openedFolder = if (fileUcFolderUri != null) {
-        runCatching {
-            context.startActivity(
-                Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(fileUcFolderUri, "vnd.android.document/directory")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-            )
-        }.isSuccess
-    } else {
-        false
-    }
-
-    val opened = openedFolder || runCatching {
-        context.startActivity(
-            Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }.isSuccess
-    if (!opened) {
+    if (!DownloadStorageHelper.launchSystemDownloadsApp(context)) {
         Toast.makeText(context, "Open your Downloads/FileUC folder to view files", Toast.LENGTH_SHORT).show()
     }
 }
@@ -2774,7 +2737,7 @@ private fun ReceivedFolderCard(onOpenFolder: () -> Unit) {
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        painter = painterResource(id = R.drawable.ic_files),
+                        painter = painterResource(id = R.drawable.ic_received_folder),
                         contentDescription = null,
                         tint = FileUCViolet,
                         modifier = Modifier.size(20.dp)
@@ -2782,15 +2745,14 @@ private fun ReceivedFolderCard(onOpenFolder: () -> Unit) {
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Downloads / FileUC",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontFamily = FontFamily.Monospace,
+                        text = "Downloads/FileUC",
+                        style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Files from PC auto-save here • Tap to open",
+                        text = "Files from PC auto-save here",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -2812,7 +2774,8 @@ private fun openSingleFileTarget(
     context: Context,
     rawTarget: String,
     mimeType: String,
-    isOutgoing: Boolean
+    isOutgoing: Boolean,
+    onOpenDownloadsSheet: (() -> Unit)? = null
 ): Boolean {
     val target = rawTarget.trim()
     val contentUri = when {
@@ -2837,19 +2800,9 @@ private fun openSingleFileTarget(
     } ?: return false
 
     val mime = mimeType.ifBlank { "*/*" }
-    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(contentUri, mime)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    val launched = runCatching { context.startActivity(viewIntent) }.isSuccess ||
-        runCatching {
-            context.startActivity(
-                Intent.createChooser(viewIntent, "Open with")
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        }.isSuccess
+    val launched = DownloadStorageHelper.openFileWithChooser(context, contentUri, mime)
     if (!launched && !isOutgoing) {
-        openDownloadsFolder(context)
+        if (onOpenDownloadsSheet != null) onOpenDownloadsSheet() else openDownloadsFolder(context)
     }
     return launched
 }
@@ -2857,7 +2810,8 @@ private fun openSingleFileTarget(
 private fun openHistoryItem(
     context: Context,
     item: TransferHistoryItem,
-    onShowMultiFiles: (String, List<HistoryFileEntry>) -> Unit = { _, _ -> }
+    onShowMultiFiles: (String, List<HistoryFileEntry>) -> Unit = { _, _ -> },
+    onOpenDownloadsSheet: () -> Unit = { openDownloadsFolder(context) }
 ) {
     fun copyText(value: String) {
         val cleaned = value.trim()
@@ -2888,27 +2842,27 @@ private fun openHistoryItem(
         DeviceStore.ACTION_OPEN_FILES -> {
             val entries = parseHistoryFileEntries(item)
             if (entries.size == 1) {
-                if (!openSingleFileTarget(context, entries[0].target, entries[0].mime, item.isOutgoing) && !item.isOutgoing) {
-                    openDownloadsFolder(context)
+                if (!openSingleFileTarget(context, entries[0].target, entries[0].mime, item.isOutgoing, onOpenDownloadsSheet) && !item.isOutgoing) {
+                    onOpenDownloadsSheet()
                 }
             } else if (entries.isNotEmpty()) {
                 onShowMultiFiles(item.title, entries)
             } else if (!item.isOutgoing) {
-                openDownloadsFolder(context)
+                onOpenDownloadsSheet()
             } else {
                 Toast.makeText(context, "Files from this transfer are no longer accessible", Toast.LENGTH_SHORT).show()
             }
         }
         DeviceStore.ACTION_OPEN_FILE -> {
-            if (!openSingleFileTarget(context, item.actionTarget, item.mimeType, item.isOutgoing)) {
+            if (!openSingleFileTarget(context, item.actionTarget, item.mimeType, item.isOutgoing, onOpenDownloadsSheet)) {
                 if (!item.isOutgoing) {
-                    openDownloadsFolder(context)
+                    onOpenDownloadsSheet()
                 } else {
                     Toast.makeText(context, "File access is no longer available", Toast.LENGTH_SHORT).show()
                 }
             }
         }
-        DeviceStore.ACTION_OPEN_DOWNLOADS -> openDownloadsFolder(context)
+        DeviceStore.ACTION_OPEN_DOWNLOADS -> onOpenDownloadsSheet()
         else -> {
             val fallback = item.actionTarget.ifBlank { item.detail }.trim()
             if (fallback.startsWith("http://", ignoreCase = true) ||
@@ -2922,7 +2876,7 @@ private fun openHistoryItem(
                 }.isSuccess
                 if (!opened) copyText(fallback)
             } else if (item.title.contains("Received", ignoreCase = true) && item.fileNames.isNotEmpty()) {
-                openDownloadsFolder(context)
+                onOpenDownloadsSheet()
             } else if (item.fileNames.isNotEmpty() || item.title.startsWith("Sent ", ignoreCase = true)) {
                 Toast.makeText(context, "Files from this older transfer aren't linked", Toast.LENGTH_SHORT).show()
             } else if (item.title.contains("failed", ignoreCase = true) || item.title.contains("rejected", ignoreCase = true)) {

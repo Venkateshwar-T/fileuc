@@ -108,6 +108,7 @@ jobs:
         run: |
           cargo ndk -t arm64-v8a -o mobile/android/app/src/main/jniLibs build --release -p fileuc-mobile-core
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item "mobile/android/app/src/main/jniLibs/arm64-v8a/libironpages-*.so", "mobile/android/app/src/main/jniLibs/arm64-v8a/libpdfium_render-*.so" -ErrorAction SilentlyContinue
           $soPath = "mobile/android/app/src/main/jniLibs/arm64-v8a/libfileuc_mobile_core.so"
           if (-not (Test-Path $soPath)) {
             throw "Missing compiled native library at $soPath"

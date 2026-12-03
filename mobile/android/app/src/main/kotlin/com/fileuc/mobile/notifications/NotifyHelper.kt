@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -20,6 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 object NotifyHelper {
     const val CHANNEL_TRANSFERS = "fileuc_transfers"
+    const val CHANNEL_TRANSFER_ALERTS = "fileuc_transfer_alerts"
     const val CHANNEL_INCOMING = "fileuc_incoming"
     const val CHANNEL_BACKGROUND = "fileuc_background"
 
@@ -43,10 +45,17 @@ object NotifyHelper {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val transferChannel = NotificationChannel(
             CHANNEL_TRANSFERS,
-            "File Transfers",
+            "Transfer Progress",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Live progress and completion notifications for uploads and downloads"
+            description = "Ongoing progress bars for active uploads, downloads, and conversions"
+        }
+        val transferAlertsChannel = NotificationChannel(
+            CHANNEL_TRANSFER_ALERTS,
+            "Completed Transfers & Conversions",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Pop-up alerts when files are saved or conversions complete"
         }
         val incomingChannel = NotificationChannel(
             CHANNEL_INCOMING,
@@ -64,6 +73,7 @@ object NotifyHelper {
             setShowBadge(false)
         }
         nm.createNotificationChannel(transferChannel)
+        nm.createNotificationChannel(transferAlertsChannel)
         nm.createNotificationChannel(incomingChannel)
         nm.createNotificationChannel(backgroundChannel)
     }
@@ -220,36 +230,107 @@ object NotifyHelper {
         nm.notify(id, notif)
     }
 
+    fun postOperationProgress(
+        context: Context,
+        id: Int,
+        title: String,
+        detail: String,
+        percent: Int,
+        cancelIntent: PendingIntent? = null
+    ) {
+        ensureChannels(context)
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val clamped = percent.coerceIn(0, 100)
+        val builder = NotificationCompat.Builder(context, CHANNEL_TRANSFERS)
+            .setSmallIcon(R.drawable.ic_tile)
+            .setContentTitle(title)
+            .setContentText(detail)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(100, clamped, clamped == 0)
+        if (cancelIntent != null) {
+            builder.addAction(0, "Cancel", cancelIntent)
+        }
+        nm.notify(id, builder.build())
+    }
+
     fun postTransferComplete(
         context: Context,
         id: Int,
         title: String,
         detail: String,
         viewUri: Uri? = null,
-        mimeType: String = "*/*"
+        mimeType: String = "*/*",
+        cancelProgressId: Int = -1,
+        shareUris: List<Uri> = emptyList(),
+        openIntentOverride: Intent? = null
     ) {
         ensureChannels(context)
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val builder = NotificationCompat.Builder(context, CHANNEL_TRANSFERS)
+        if (cancelProgressId != -1 && cancelProgressId != id) {
+            nm.cancel(cancelProgressId)
+        }
+        val builder = NotificationCompat.Builder(context, CHANNEL_TRANSFER_ALERTS)
             .setSmallIcon(R.drawable.ic_tile)
             .setContentTitle(title)
             .setContentText(detail)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setOngoing(false)
             .setProgress(0, 0, false)
             .setAutoCancel(true)
 
-        if (viewUri != null && viewUri.scheme == "content") {
-            val open = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(viewUri, mimeType.ifBlank { "*/*" })
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        val openIntent = openIntentOverride ?: viewUri?.takeIf { it.scheme == "content" }?.let { uri ->
+            val rawView = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mimeType.ifBlank { "*/*" })
+                clipData = ClipData.newRawUri("", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
+            Intent.createChooser(rawView, "Open file").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        if (openIntent != null) {
             val pi = PendingIntent.getActivity(
                 context,
-                id,
-                open,
+                id * 10 + 1,
+                openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             builder.setContentIntent(pi)
+            builder.addAction(0, "Open", pi)
+        }
+
+        val validShareUris = shareUris.filter { it.scheme == "content" }
+        if (validShareUris.isNotEmpty()) {
+            val baseShare = if (validShareUris.size == 1) {
+                Intent(Intent.ACTION_SEND).apply {
+                    type = mimeType.ifBlank { "*/*" }
+                    putExtra(Intent.EXTRA_STREAM, validShareUris.first())
+                    clipData = ClipData.newRawUri("", validShareUris.first())
+                }
+            } else {
+                Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                    type = mimeType.ifBlank { "*/*" }
+                    putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(validShareUris))
+                    val cd = ClipData.newRawUri("", validShareUris.first())
+                    for (i in 1 until validShareUris.size) {
+                        cd.addItem(ClipData.Item(validShareUris[i]))
+                    }
+                    clipData = cd
+                }
+            }
+            baseShare.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val chooser = Intent.createChooser(baseShare, "Share converted file(s)").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val sharePi = PendingIntent.getActivity(
+                context,
+                id * 10 + 2,
+                chooser,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, "Share", sharePi)
         }
 
         nm.notify(id, builder.build())

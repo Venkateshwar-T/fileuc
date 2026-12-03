@@ -19,6 +19,8 @@ bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
 fileuc-types = { path = "../fileuc-types", features = ["serde"] }
+fileuc-convert = { path = "../fileuc-convert" }
+gif = "0.13"
 uniffi = "0.28"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"

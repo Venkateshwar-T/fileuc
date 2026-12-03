@@ -161,36 +161,40 @@ class ShareActivity : ComponentActivity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun extractSharedUris(intent: Intent?): List<Uri> {
-        if (intent == null) return emptyList()
-        val fromExtra = when (intent.action) {
-            Intent.ACTION_SEND -> {
-                val u = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                }
-                listOfNotNull(u)
-            }
-            Intent.ACTION_SEND_MULTIPLE -> {
-                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
-                }
-                list?.filterNotNull().orEmpty()
-            }
-            else -> emptyList()
-        }
-        if (fromExtra.isNotEmpty()) return fromExtra
+    private fun extractSharedUris(intent: Intent?): List<Uri> =
+        extractSharedUrisFromIntent(intent)
+}
 
-        val clip = intent.clipData ?: return emptyList()
-        val fromClip = ArrayList<Uri>(clip.itemCount)
-        for (i in 0 until clip.itemCount) {
-            clip.getItemAt(i)?.uri?.let { fromClip.add(it) }
+@Suppress("DEPRECATION")
+internal fun extractSharedUrisFromIntent(intent: Intent?): List<Uri> {
+    if (intent == null) return emptyList()
+    val fromExtra = when (intent.action) {
+        Intent.ACTION_SEND -> {
+            val u = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            listOfNotNull(u)
         }
-        return fromClip
+        Intent.ACTION_SEND_MULTIPLE -> {
+            val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            list?.filterNotNull().orEmpty()
+        }
+        else -> emptyList()
     }
+    if (fromExtra.isNotEmpty()) return fromExtra
+
+    val clip = intent.clipData ?: return emptyList()
+    val fromClip = ArrayList<Uri>(clip.itemCount)
+    for (i in 0 until clip.itemCount) {
+        clip.getItemAt(i)?.uri?.let { fromClip.add(it) }
+    }
+    return fromClip
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -482,6 +486,12 @@ private fun ShareBottomSheetContent(
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = FileUCViolet)
                         Text("Loading paired PCs...", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                } else if (pairedPcs.isEmpty()) {
+                    Text(
+                        text = "No paired PCs connected yet. Use Scan QR to Send to transfer to any PC.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 for (pc in pairedPcs) {
                     val ep = discoveredAddrs[pc.pcId] ?: pc.endpoint

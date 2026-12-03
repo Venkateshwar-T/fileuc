@@ -151,11 +151,12 @@ internal object DirectFileDownloader {
             runCatching {
                 NotifyHelper.postTransferComplete(
                     appContext,
-                    notifId,
+                    notifId + 1,
                     "Saved to ${target.locationLabel}",
                     fileName,
                     shareableUri,
-                    mime
+                    mime,
+                    cancelProgressId = notifId
                 )
             }
             true
@@ -172,7 +173,13 @@ internal object DirectFileDownloader {
             val msg = "${pc.pcName} was unpaired or session expired."
             store.addHistory("Download failed", "$fileName: ${msg.take(48)}", isOutgoing = false)
             runCatching {
-                NotifyHelper.postTransferComplete(appContext, notifId, "Download Failed", msg)
+                NotifyHelper.postTransferComplete(
+                    appContext,
+                    notifId + 1,
+                    "Download Failed",
+                    msg,
+                    cancelProgressId = notifId
+                )
             }
             false
         } catch (e: Exception) {
@@ -183,9 +190,10 @@ internal object DirectFileDownloader {
             runCatching {
                 NotifyHelper.postTransferComplete(
                     appContext,
-                    notifId,
+                    notifId + 1,
                     "Download Failed",
-                    msg
+                    msg,
+                    cancelProgressId = notifId
                 )
             }
             false

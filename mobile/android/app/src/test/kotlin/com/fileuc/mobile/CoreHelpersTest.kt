@@ -1,5 +1,6 @@
 package com.fileuc.mobile
 
+import com.fileuc.mobile.fileops.FileOpsCatalog
 import com.fileuc.mobile.network.FailureReason
 import com.fileuc.mobile.network.LanNetworkState
 import com.fileuc.mobile.network.LanReachability
@@ -121,5 +122,37 @@ class CoreHelpersTest {
         val pending = DeviceStore.decodePendingUnpairs(pendingJson)
         assertEquals(1, pending.size)
         assertEquals("pc-9", pending[0].pcId)
+    }
+
+    @Test
+    fun fileOpsCatalog_sortsDetectedOpsByMruAndFormatsEta() {
+        val detected = listOf("to_png", "to_jpg", "to_pdf", "reduce_size")
+        val recent = listOf("reduce_size", "to_pdf", "unused_op")
+        val sorted = FileOpsCatalog.sortActionIdsByMru(detected, recent)
+        assertEquals(listOf("reduce_size", "to_pdf", "to_png", "to_jpg"), sorted)
+
+        assertEquals("~1s left", FileOpsCatalog.formatEtaSeconds(0L))
+        assertEquals("~42s left", FileOpsCatalog.formatEtaSeconds(42L))
+        assertEquals("~2m left", FileOpsCatalog.formatEtaSeconds(120L))
+        assertEquals("~1m 5s left", FileOpsCatalog.formatEtaSeconds(65L))
+    }
+
+    @Test
+    fun shareOpsAlias_resolvesExtensionSpecificActions() {
+        assertEquals("to_png", resolvePresetActionId("com.fileuc.mobile.ShareOpToPngAlias", listOf("logo.svg")))
+        assertEquals("to_png", resolvePresetActionId("com.fileuc.mobile.ShareOpToPngAlias", listOf("photo.jpg")))
+        assertEquals("doc_to_pdf", resolvePresetActionId("com.fileuc.mobile.ShareOpToPdfAlias", listOf("report.docx")))
+        assertEquals("md_to_pdf", resolvePresetActionId("com.fileuc.mobile.ShareOpToPdfAlias", listOf("notes.md")))
+        assertEquals("pdf_to_docx", resolvePresetActionId("com.fileuc.mobile.ShareOpPdfToDocxAlias", listOf("doc.pdf")))
+        assertEquals("reduce_size", resolvePresetActionId("com.fileuc.mobile.ShareOpCompressAlias", listOf("pic.png")))
+        assertEquals("resize", resolvePresetActionId("com.fileuc.mobile.ShareOpResizeAlias", listOf("pic.png")))
+        assertEquals("strip_metadata", resolvePresetActionId("com.fileuc.mobile.ShareOpStripExifAlias", listOf("pic.jpg")))
+        assertEquals("lock_pdf", resolvePresetActionId("com.fileuc.mobile.ShareOpLockPdfAlias", listOf("doc.pdf")))
+        assertEquals("video_to_m4a", resolvePresetActionId("com.fileuc.mobile.ShareOpVideoToAudioAlias", listOf("clip.mp4")))
+        assertEquals("to_aac", resolvePresetActionId("com.fileuc.mobile.ShareOpToM4aAlias", listOf("song.mp3")))
+        assertEquals("to_wav", resolvePresetActionId("com.fileuc.mobile.ShareOpToWavAlias", listOf("song.mp3")))
+        assertEquals("pptx_to_pdf", resolvePresetActionId("com.fileuc.mobile.ShareOpPptxToPdfAlias", listOf("deck.pptx")))
+        assertEquals("excel_to_pdf", resolvePresetActionId("com.fileuc.mobile.ShareOpExcelToPdfAlias", listOf("sheet.xlsx")))
+        assertNull(resolvePresetActionId("com.fileuc.mobile.ShareOpsActivity", listOf("pic.png")))
     }
 }

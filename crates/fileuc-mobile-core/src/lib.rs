@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 use tungstenite::Message;
 use url::Url;
 
+pub mod convert;
+pub use convert::*;
+
 uniffi::setup_scaffolding!();
 
 const STREAM_BUF_SIZE: usize = 64 * 1024;
@@ -34,6 +37,8 @@ pub enum MobileCoreError {
     Cancelled,
     #[error("File I/O error: {msg}")]
     Io { msg: String },
+    #[error("Conversion error: {msg}")]
+    Conversion { msg: String },
     #[error("Server rejected request ({code}): {msg}")]
     Http { code: u16, msg: String },
 }
