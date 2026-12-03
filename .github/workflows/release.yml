@@ -112,9 +112,17 @@ jobs:
           if (-not (Test-Path $soPath)) {
             throw "Missing compiled native library at $soPath"
           }
-          cargo run --release -p fileuc-mobile-core --features bindgen-cli --bin uniffi-bindgen -- `
-            generate --library $soPath --language kotlin --out-dir mobile/android/app/src/main/kotlin
+          # [profile.release] has strip = true, which strips UNIFFI_META symbols from libfileuc_mobile_core.so.
+          # Build the unstripped host cdylib to extract UniFFI Kotlin bindings reliably.
+          cargo build -p fileuc-mobile-core
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo run -p fileuc-mobile-core --features bindgen-cli --bin uniffi-bindgen -- `
+            generate --library --crate fileuc_mobile_core --no-format --language kotlin --out-dir mobile/android/app/src/main/kotlin target/debug/fileuc_mobile_core.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ktPath = "mobile/android/app/src/main/kotlin/uniffi/fileuc_mobile_core/fileuc_mobile_core.kt"
+          if (-not (Test-Path $ktPath)) {
+            throw "UniFFI failed to generate Kotlin bindings at $ktPath"
+          }
 
       - name: Test, Lint & Build Signed Android Release APK
         shell: pwsh
