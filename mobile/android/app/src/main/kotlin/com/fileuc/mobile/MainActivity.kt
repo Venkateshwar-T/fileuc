@@ -12,6 +12,7 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
@@ -67,6 +68,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -1336,6 +1338,16 @@ private fun MainDashboardScreen(
                                         statusMessage = lastError?.let { friendlyMobileError(it, failedPcName, lanState) } ?: "Failed to send text"
                                     }
                                 }
+                            }
+                        )
+                    }
+
+                    item(key = "received_folder_card") {
+                        Spacer(Modifier.height(2.dp))
+                        ReceivedFolderCard(
+                            onOpenFolder = {
+                                dismissInputFocus()
+                                openDownloadsFolder(context)
                             }
                         )
                     }
@@ -2703,7 +2715,27 @@ private fun parseHistoryFileEntries(item: TransferHistoryItem): List<HistoryFile
 }
 
 private fun openDownloadsFolder(context: Context) {
-    val opened = runCatching {
+    val fileUcFolderUri = runCatching {
+        DocumentsContract.buildDocumentUri(
+            "com.android.externalstorage.documents",
+            "primary:Download/FileUC"
+        )
+    }.getOrNull()
+
+    val openedFolder = if (fileUcFolderUri != null) {
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(fileUcFolderUri, "vnd.android.document/directory")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            )
+        }.isSuccess
+    } else {
+        false
+    }
+
+    val opened = openedFolder || runCatching {
         context.startActivity(
             Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -2711,6 +2743,68 @@ private fun openDownloadsFolder(context: Context) {
     }.isSuccess
     if (!opened) {
         Toast.makeText(context, "Open your Downloads/FileUC folder to view files", Toast.LENGTH_SHORT).show()
+    }
+}
+
+@Composable
+private fun ReceivedFolderCard(onOpenFolder: () -> Unit) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            "RECEIVED FILES",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(6.dp))
+        Card(
+            onClick = onOpenFolder,
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(FileUCViolet.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_files),
+                        contentDescription = null,
+                        tint = FileUCViolet,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Downloads / FileUC",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Files from PC auto-save here • Tap to open",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = "Open",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = FileUCViolet
+                )
+            }
+        }
     }
 }
 

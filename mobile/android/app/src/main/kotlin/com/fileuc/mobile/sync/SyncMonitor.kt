@@ -3,6 +3,7 @@ package com.fileuc.mobile.sync
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.fileuc.mobile.DirectFileDownloader
 import com.fileuc.mobile.DirectShareUpdater
 import com.fileuc.mobile.notifications.NotifyHelper
 import com.fileuc.mobile.security.DeviceStore
@@ -11,8 +12,10 @@ import uniffi.fileuc_mobile_core.IncomingPushEvent
 import uniffi.fileuc_mobile_core.MobileCoreException
 import uniffi.fileuc_mobile_core.SyncEventListener
 import uniffi.fileuc_mobile_core.connectPcEventStream
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -29,6 +32,10 @@ class SyncSessionManager(private val appContext: Context) {
     private val activeWorkers = ConcurrentHashMap<String, WorkerEntry>()
     private val connectedEntries = ConcurrentHashMap<String, WorkerEntry>()
     private val listeners = CopyOnWriteArraySet<Listener>()
+    private val downloadExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "fileuc-auto-dl").apply { isDaemon = true }
+    }
+    private val seenOffers = Collections.synchronizedSet(LinkedHashSet<String>())
 
     private data class WorkerEntry(
         val pc: StoredPc,
@@ -130,14 +137,29 @@ class SyncSessionManager(private val appContext: Context) {
                                         notifyUpdated()
                                     }
                                     is IncomingPushEvent.FileOffer -> {
-                                        NotifyHelper.postIncomingFileOffer(
-                                            appContext,
-                                            pc.pcId,
-                                            pcName,
-                                            event.fileName,
-                                            event.fileSize.toLong(),
-                                            event.downloadPath
-                                        )
+                                        val offerKey = "${pc.pcId}|${event.offerId}|${event.downloadPath}"
+                                        val shouldStart = synchronized(seenOffers) {
+                                            if (seenOffers.size > 200) {
+                                                val it = seenOffers.iterator()
+                                                if (it.hasNext()) {
+                                                    it.next()
+                                                    it.remove()
+                                                }
+                                            }
+                                            seenOffers.add(offerKey)
+                                        }
+                                        if (shouldStart) {
+                                            val resolvedEp = endpoint
+                                            downloadExecutor.execute {
+                                                DirectFileDownloader.downloadAndSave(
+                                                    appContext = appContext,
+                                                    pcId = pc.pcId,
+                                                    rawName = event.fileName,
+                                                    downloadPath = event.downloadPath,
+                                                    liveEndpointOverride = resolvedEp
+                                                )
+                                            }
+                                        }
                                     }
                                     is IncomingPushEvent.Unpaired -> {
                                         disconnectedByAuth = true

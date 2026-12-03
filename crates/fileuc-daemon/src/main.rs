@@ -856,9 +856,18 @@ fn main() {
                         } else if card.tab == QrShareTab::Internet && !card.is_cloudflared_installed && !card.is_downloading && card.hit_test_download_btn(rel_x, rel_y, cx, cy) {
                             card.is_downloading = true;
                             card.download_pct = Some(0);
+                            card.smooth_download_pct = 0.0;
                             let (tx, rx) = mpsc::channel();
                             cloudflared_dl_rx = Some(rx);
                             fileuc_daemon::cloudflared::start_download(tx);
+                            qr_card_dirty = true;
+                        } else if card.hit_test_retry_btn(rel_x, rel_y, cx, cy) {
+                            start_tunnel_for_endpoint(
+                                &share_server,
+                                &receive_server,
+                                card,
+                                &mut cloudflare_tunnel,
+                            );
                             qr_card_dirty = true;
                         } else if let Some(tab) = card.hit_test_tab(rel_x, rel_y, cx, cy) {
                             if tab != card.tab {
@@ -1121,6 +1130,7 @@ fn main() {
                         let tab_hov = card.hit_test_tab(rel_x, rel_y, cx, cy);
                         let copy_hov = card.hit_test_copy_btn(rel_x, rel_y, cx, cy);
                         let dl_hov = card.hit_test_download_btn(rel_x, rel_y, cx, cy);
+                        let retry_hov = card.hit_test_retry_btn(rel_x, rel_y, cx, cy);
                         let raw_dev_hov = card.hit_test_device_btn(rel_x, rel_y, cx, cy);
                         let dev_hov = raw_dev_hov.filter(|&i| {
                             card.paired_buttons.get(i).map_or(false, |b| b.is_online)
@@ -1129,12 +1139,14 @@ fn main() {
                             || card.hovered_tab != tab_hov
                             || card.is_copy_hovered != copy_hov
                             || card.is_download_btn_hovered != dl_hov
+                            || card.is_retry_hovered != retry_hov
                             || card.hovered_device_idx != dev_hov
                         {
                             card.is_close_hovered = close_hov;
                             card.hovered_tab = tab_hov;
                             card.is_copy_hovered = copy_hov;
                             card.is_download_btn_hovered = dl_hov;
+                            card.is_retry_hovered = retry_hov;
                             card.hovered_device_idx = dev_hov;
                             qr_card_dirty = true;
                         }
@@ -1142,6 +1154,7 @@ fn main() {
                             || tab_hov.is_some()
                             || copy_hov
                             || dev_hov.is_some()
+                            || retry_hov
                             || (card.tab == QrShareTab::Internet && !card.is_cloudflared_installed && dl_hov)
                         {
                             is_hand = true;
@@ -2438,6 +2451,7 @@ fn main() {
                     match progress {
                         fileuc_daemon::cloudflared::DownloadProgress::Starting => {
                             card.download_pct = Some(0);
+                            card.smooth_download_pct = 0.0;
                             qr_card_dirty = true;
                         }
                         fileuc_daemon::cloudflared::DownloadProgress::Progress(pct) => {
@@ -2448,6 +2462,7 @@ fn main() {
                             card.is_downloading = false;
                             card.is_cloudflared_installed = true;
                             card.download_pct = None;
+                            card.smooth_download_pct = 0.0;
                             qr_card_dirty = true;
                             if card.tab == QrShareTab::Internet && card.internet_url.is_none() {
                                 start_tunnel_for_endpoint(
@@ -2461,6 +2476,7 @@ fn main() {
                         fileuc_daemon::cloudflared::DownloadProgress::Error(err) => {
                             card.is_downloading = false;
                             card.download_pct = None;
+                            card.smooth_download_pct = 0.0;
                             card.set_tunnel_error(&err);
                             qr_card_dirty = true;
                         }
@@ -3349,12 +3365,18 @@ fn start_tunnel_for_endpoint(
     card: &mut QrCardState,
     cloudflare_tunnel: &mut Option<fileuc_daemon::cloudflared::CloudflareTunnel>,
 ) {
+    if let Some(mut old) = cloudflare_tunnel.take() {
+        old.stop();
+    }
     let endpoint = share_server
         .as_ref()
         .map(|s| (s.port, s.url.as_str()))
         .or_else(|| receive_server.as_ref().map(|r| (r.port, r.url.as_str())));
 
     if let Some((port, url)) = endpoint {
+        card.is_connecting_tunnel = true;
+        card.tunnel_error = None;
+        card.is_retry_hovered = false;
         let path = url.split('/').skip(3).collect::<Vec<&str>>().join("/");
         match fileuc_daemon::cloudflared::CloudflareTunnel::start(port, &format!("/{}", path)) {
             Ok(tunnel) => {

@@ -57,7 +57,10 @@ pub struct QrCardState {
     pub is_cloudflared_installed: bool,
     pub is_downloading: bool,
     pub download_pct: Option<u8>,
+    pub smooth_download_pct: f32,
+    pub anim_phase: f32,
     pub is_download_btn_hovered: bool,
+    pub is_retry_hovered: bool,
     pub file_name: String,
     pub file_size_formatted: String,
     pub status: QrShareStatus,
@@ -118,7 +121,10 @@ impl QrCardState {
             is_cloudflared_installed: true,
             is_downloading: false,
             download_pct: None,
+            smooth_download_pct: 0.0,
+            anim_phase: 0.0,
             is_download_btn_hovered: false,
+            is_retry_hovered: false,
             file_name: title.to_string(),
             file_size_formatted: subtitle_prefix.to_string(),
             status: QrShareStatus::WaitingForScan,
@@ -178,6 +184,7 @@ impl QrCardState {
             return;
         }
         self.tab = tab;
+        self.is_retry_hovered = false;
         match tab {
             QrShareTab::Local => {
                 if let Ok(qr) = QrCode::encode_text(&self.local_url) {
@@ -299,6 +306,15 @@ impl QrCardState {
             animating = true;
         }
         if self.status == QrShareStatus::Success && self.badge_spring.tick(dt) {
+            animating = true;
+        }
+        if self.is_downloading || (self.tab == QrShareTab::Internet && self.is_connecting_tunnel) {
+            self.anim_phase = (self.anim_phase + dt * 3.2) % (std::f32::consts::TAU * 100.0);
+            if self.is_downloading {
+                let target = self.download_pct.unwrap_or(0) as f32;
+                let step = (dt * 12.0).min(1.0);
+                self.smooth_download_pct += (target - self.smooth_download_pct) * step;
+            }
             animating = true;
         }
         if let Some(t) = self.copy_feedback_timer {
@@ -442,6 +458,32 @@ impl QrCardState {
         let btn_h = 40.0 * dpi * scale;
         let btn_left = cx - btn_w / 2.0;
         let btn_top = tabs_bottom + 98.0 * dpi * scale;
+
+        let px = cx + rel_x;
+        let py = cy + rel_y;
+        px >= btn_left && px <= btn_left + btn_w && py >= btn_top && py <= btn_top + btn_h
+    }
+
+    pub fn hit_test_retry_btn(&self, rel_x: f32, rel_y: f32, cx: f32, cy: f32) -> bool {
+        if self.tab != QrShareTab::Internet
+            || !self.is_cloudflared_installed
+            || self.is_connecting_tunnel
+            || self.tunnel_error.is_none()
+        {
+            return false;
+        }
+        let scale = if self.pop_in.value() > 0.0 { self.pop_in.value() } else { 1.0 };
+        let dpi = self.dpi_scale;
+        let base_h = self.card_height_dip() * dpi;
+        let tabs_y = cy - (base_h / 2.0 - 64.0 * dpi) * scale;
+        let tab_h = 32.0 * dpi * scale;
+        let pad_size = 176.0 * dpi * scale;
+        let pad_top = tabs_y + tab_h + 10.0 * dpi * scale;
+
+        let btn_w = 112.0 * dpi * scale;
+        let btn_h = 30.0 * dpi * scale;
+        let btn_left = cx - btn_w / 2.0;
+        let btn_top = pad_top + pad_size / 2.0 + 10.0 * dpi * scale;
 
         let px = cx + rel_x;
         let py = cy + rel_y;
@@ -639,9 +681,10 @@ pub fn render_qr_card(
                 pt.anti_alias = true;
                 pixmap.fill_path(&p, &pt, FillRule::Winding, Transform::identity(), None);
             }
-            let fill_pct = (state.download_pct.unwrap_or(30) as f32 / 100.0).clamp(0.05, 1.0);
+            let fill_pct = (state.smooth_download_pct / 100.0).clamp(0.03, 1.0);
+            let fill_w = bar_w * fill_pct;
             let mut bar_fg_pb = PathBuilder::new();
-            push_rounded_rect(&mut bar_fg_pb, bar_left, bar_top, bar_w * fill_pct, bar_h, 4.0 * dpi * scale);
+            push_rounded_rect(&mut bar_fg_pb, bar_left, bar_top, fill_w, bar_h, 4.0 * dpi * scale);
             if let Some(p) = bar_fg_pb.finish() {
                 let mut pt = Paint::default();
                 pt.set_color(theme.slice_hover_fill);
@@ -649,8 +692,30 @@ pub fn render_qr_card(
                 pixmap.fill_path(&p, &pt, FillRule::Winding, Transform::identity(), None);
             }
 
-            let pct = state.download_pct.unwrap_or(30);
-            let pct_text = format!("{pct}% • Please wait...");
+            // Live animated shimmer highlight sweeping smoothly across the progress bar
+            let cycle = (state.anim_phase * 0.45) % 1.0;
+            let shimmer_w = (36.0 * dpi * scale).min(fill_w.max(12.0 * dpi * scale));
+            let travel_span = (bar_w + shimmer_w).max(1.0);
+            let raw_left = bar_left - shimmer_w + cycle * travel_span;
+            let clip_left = raw_left.max(bar_left);
+            let clip_right = (raw_left + shimmer_w).min(bar_left + fill_w.max(bar_w * 0.14));
+            if clip_right > clip_left + 1.0 {
+                let mut shim_pb = PathBuilder::new();
+                push_rounded_rect(&mut shim_pb, clip_left, bar_top, clip_right - clip_left, bar_h, 4.0 * dpi * scale);
+                if let Some(sp) = shim_pb.finish() {
+                    let mut spt = Paint::default();
+                    spt.set_color_rgba8(255, 255, 255, 115);
+                    spt.anti_alias = true;
+                    pixmap.fill_path(&sp, &spt, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+
+            let pct = state.download_pct.unwrap_or(0);
+            let pct_text = if pct >= 93 {
+                format!("{pct}% • Verifying signature...")
+            } else {
+                format!("{pct}% • Downloading...")
+            };
             fonts.draw_text_centered(
                 pixmap,
                 &pct_text,
@@ -721,41 +786,136 @@ pub fn render_qr_card(
             );
         }
     } else if state.tab == QrShareTab::Internet && state.is_connecting_tunnel {
+        // Animated rotating spinner arc above connecting text
+        let spin_cy = pad_top + pad_size / 2.0 - 30.0 * dpi * scale;
+        let spin_r = 14.0 * dpi * scale;
+        let mut ring_pb = PathBuilder::new();
+        let steps = 28;
+        for i in 0..=steps {
+            let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+            let px = cx + a.cos() * spin_r;
+            let py = spin_cy + a.sin() * spin_r;
+            if i == 0 {
+                ring_pb.move_to(px, py);
+            } else {
+                ring_pb.line_to(px, py);
+            }
+        }
+        if let Some(rp) = ring_pb.finish() {
+            let mut rpt = Paint::default();
+            rpt.set_color_rgba8(220, 224, 232, 255);
+            rpt.anti_alias = true;
+            let rs = Stroke { width: 3.0 * dpi * scale, ..Default::default() };
+            pixmap.stroke_path(&rp, &rpt, &rs, Transform::identity(), None);
+        }
+
+        let arc_start = state.anim_phase * 2.2;
+        let arc_span = std::f32::consts::PI * 1.15;
+        let mut arc_pb = PathBuilder::new();
+        let arc_steps = 18;
+        for i in 0..=arc_steps {
+            let a = arc_start + (i as f32 / arc_steps as f32) * arc_span;
+            let px = cx + a.cos() * spin_r;
+            let py = spin_cy + a.sin() * spin_r;
+            if i == 0 {
+                arc_pb.move_to(px, py);
+            } else {
+                arc_pb.line_to(px, py);
+            }
+        }
+        if let Some(ap) = arc_pb.finish() {
+            let mut apt = Paint::default();
+            apt.set_color(theme.slice_hover_fill);
+            apt.anti_alias = true;
+            let arc_stroke = Stroke {
+                width: 3.2 * dpi * scale,
+                line_cap: tiny_skia::LineCap::Round,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&ap, &apt, &arc_stroke, Transform::identity(), None);
+        }
+
         fonts.draw_text_centered(
             pixmap,
             "Creating secure link...",
             cx,
-            pad_top + pad_size / 2.0 - 8.0 * dpi * scale,
-            16.0 * dpi * scale,
-            Color::from_rgba8(80, 80, 95, 255),
+            pad_top + pad_size / 2.0 + 4.0 * dpi * scale,
+            15.5 * dpi * scale,
+            Color::from_rgba8(60, 60, 75, 255),
             true,
         );
         fonts.draw_text_centered(
             pixmap,
             "Preparing public share",
             cx,
-            pad_top + pad_size / 2.0 + 14.0 * dpi * scale,
-            13.5 * dpi * scale,
+            pad_top + pad_size / 2.0 + 24.0 * dpi * scale,
+            13.0 * dpi * scale,
             Color::from_rgba8(120, 120, 135, 255),
             false,
         );
     } else if state.tab == QrShareTab::Internet && state.tunnel_error.is_some() {
+        let mid_y = pad_top + pad_size / 2.0;
         fonts.draw_text_centered(
             pixmap,
             "Connection Failed",
             cx,
-            pad_top + pad_size / 2.0 - 8.0 * dpi * scale,
-            16.0 * dpi * scale,
+            mid_y - 34.0 * dpi * scale,
+            15.5 * dpi * scale,
             Color::from_rgba8(220, 60, 60, 255),
             true,
         );
+        let detail = state
+            .tunnel_error
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| truncate_filename(s, 26))
+            .unwrap_or_else(|| "Network unreachable".to_string());
         fonts.draw_text_centered(
             pixmap,
-            "Switch to Local tab",
+            &detail,
             cx,
-            pad_top + pad_size / 2.0 + 14.0 * dpi * scale,
+            mid_y - 12.0 * dpi * scale,
+            12.0 * dpi * scale,
+            Color::from_rgba8(110, 110, 125, 255),
+            false,
+        );
+
+        let btn_w = 112.0 * dpi * scale;
+        let btn_h = 30.0 * dpi * scale;
+        let btn_left = cx - btn_w / 2.0;
+        let btn_top = mid_y + 10.0 * dpi * scale;
+        let mut rbtn_pb = PathBuilder::new();
+        push_rounded_rect(&mut rbtn_pb, btn_left, btn_top, btn_w, btn_h, 7.0 * dpi * scale);
+        if let Some(rbp) = rbtn_pb.finish() {
+            let mut rp = Paint::default();
+            if state.is_retry_hovered {
+                let r = (theme.slice_hover_fill.red() * 1.15).min(1.0);
+                let g = (theme.slice_hover_fill.green() * 1.15).min(1.0);
+                let b = (theme.slice_hover_fill.blue() * 1.15).min(1.0);
+                rp.set_color_rgba8((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 255);
+            } else {
+                rp.set_color(theme.slice_hover_fill);
+            }
+            rp.anti_alias = true;
+            pixmap.fill_path(&rbp, &rp, FillRule::Winding, Transform::identity(), None);
+        }
+        fonts.draw_text_centered(
+            pixmap,
+            "Retry",
+            cx,
+            btn_top + btn_h / 2.0,
             13.5 * dpi * scale,
-            Color::from_rgba8(120, 120, 135, 255),
+            Color::WHITE,
+            true,
+        );
+
+        fonts.draw_text_centered(
+            pixmap,
+            "or switch to Local tab",
+            cx,
+            btn_top + btn_h + 18.0 * dpi * scale,
+            12.0 * dpi * scale,
+            Color::from_rgba8(130, 130, 145, 255),
             false,
         );
     } else {
@@ -1302,5 +1462,35 @@ mod tests {
         }]);
         assert_eq!(recv.card_height_dip(), 400.0);
         assert_eq!(recv.hit_test_device_btn(0.0, 180.0, 260.0, 260.0), None);
+    }
+
+    #[test]
+    fn test_qr_card_download_animation_and_retry_hit_test() {
+        let mut card = QrCardState::new("http://192.168.1.100:8080/share/abc", "demo.pdf", 2048, 1.0).unwrap();
+        for _ in 0..60 {
+            card.tick(1.0 / 60.0);
+        }
+        assert!(!card.tick(1.0 / 60.0));
+
+        card.switch_tab(QrShareTab::Internet);
+        assert!(card.is_connecting_tunnel);
+        assert!(card.tick(1.0 / 60.0));
+
+        card.is_connecting_tunnel = false;
+        card.is_downloading = true;
+        card.download_pct = Some(50);
+        assert!(card.tick(1.0 / 60.0));
+        assert!(card.smooth_download_pct > 0.0 && card.smooth_download_pct <= 50.0);
+
+        card.is_downloading = false;
+        card.set_tunnel_error("Network timeout");
+        let cx = 240.0;
+        let cy = 240.0;
+        let base_h = card.card_height_dip();
+        let tabs_y = cy - (base_h / 2.0 - 64.0);
+        let pad_top = tabs_y + 32.0 + 10.0;
+        let btn_center_y = pad_top + 176.0 / 2.0 + 25.0;
+        assert!(card.hit_test_retry_btn(0.0, btn_center_y - cy, cx, cy));
+        assert!(!card.hit_test_retry_btn(0.0, -50.0, cx, cy));
     }
 }

@@ -197,6 +197,29 @@ object NotifyHelper {
         nm.notify(id, notif)
     }
 
+    fun postDownloadProgress(
+        context: Context,
+        id: Int,
+        fileName: String,
+        percent: Int
+    ) {
+        ensureChannels(context)
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val clamped = percent.coerceIn(0, 100)
+        val notif = NotificationCompat.Builder(context, CHANNEL_TRANSFERS)
+            .setSmallIcon(R.drawable.ic_tile)
+            .setContentTitle("Saving $fileName")
+            .setContentText(
+                if (clamped > 0) "$clamped% • Downloads/FileUC"
+                else "Saving to Downloads/FileUC..."
+            )
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(100, clamped, clamped == 0)
+            .build()
+        nm.notify(id, notif)
+    }
+
     fun postTransferComplete(
         context: Context,
         id: Int,
@@ -211,6 +234,8 @@ object NotifyHelper {
             .setSmallIcon(R.drawable.ic_tile)
             .setContentTitle(title)
             .setContentText(detail)
+            .setOngoing(false)
+            .setProgress(0, 0, false)
             .setAutoCancel(true)
 
         if (viewUri != null && viewUri.scheme == "content") {
