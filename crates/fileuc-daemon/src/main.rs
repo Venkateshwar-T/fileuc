@@ -273,6 +273,25 @@ fn main() {
         IpcMessage::StopMobileDownloadServer => {
             fileuc_daemon::apk_server::schedule_grace_stop(&apk_for_ipc);
         }
+        IpcMessage::SaveMobileApk(dest_path) => {
+            let trimmed = dest_path.trim().to_string();
+            if !trimmed.is_empty() {
+                if let Some(apk_bytes) = fileuc_daemon::apk_server::BUNDLED_APK {
+                    std::thread::spawn(move || {
+                        let mut path = std::path::PathBuf::from(trimmed);
+                        let has_apk_ext = path
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.eq_ignore_ascii_case("apk"))
+                            .unwrap_or(false);
+                        if !has_apk_ext {
+                            path.set_extension("apk");
+                        }
+                        let _ = fileuc_types::atomic_write_file(&path, apk_bytes);
+                    });
+                }
+            }
+        }
         IpcMessage::UnpairMobileDevice(device_id) => {
             let st_snapshot = if let Ok((updated, _)) = settings_store_ipc.update(|st| {
                 st.paired_devices.retain(|d| d.device_id != device_id);
@@ -2108,7 +2127,7 @@ fn main() {
                     reduce_size_card_state = None;
 
                     let is_detailed = settings.detailed_progress;
-                    let tracker = ProgressTracker::new_detailed(is_detailed);
+                    let tracker = ProgressTracker::new_for_action("reduce_size", is_detailed);
                     progress_tracker = Some(tracker);
                     let plate_dim = if is_detailed { 54.0 * hud.dpi_scale() } else { 44.0 * hud.dpi_scale() };
                     let half = plate_dim as i32;
@@ -3243,7 +3262,8 @@ fn execute_conversion_action(
         }
     } else {
         let is_detailed = settings.detailed_progress;
-        let tracker = ProgressTracker::new_detailed(is_detailed);
+        let action_display = compute_action_display(action);
+        let tracker = ProgressTracker::new_for_action(action_display, is_detailed);
         *progress_tracker = Some(tracker);
         let plate_dim = if is_detailed { 54.0 * dpi_scale } else { 44.0 * dpi_scale };
         let half = plate_dim as i32;
@@ -3255,7 +3275,6 @@ fn execute_conversion_action(
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
         let summary = compute_files_summary(&files);
-        let action_display = compute_action_display(action);
         *active_conversion_summary = summary.clone();
         *active_conversion_action = action_display.to_string();
         shared_conversion_state.update_active(&summary, action_display, 0.0, "Calculating...");

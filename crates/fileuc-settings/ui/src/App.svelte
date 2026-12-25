@@ -8,6 +8,7 @@
   import ActiveConversionBar, { type ActiveConversionInfo } from './components/ActiveConversionBar.svelte';
   import TabHome from './tabs/TabHome.svelte';
   import TabPlugins from './tabs/TabPlugins.svelte';
+  import TabMobile from './tabs/TabMobile.svelte';
   import TabSettings from './tabs/TabSettings.svelte';
 
   let activeConversion = $state<ActiveConversionInfo | null>(null);
@@ -24,6 +25,7 @@
       if (reqTab === 0) store.activeTab = 'home';
       else if (reqTab === 1) store.activeTab = 'plugins';
       else if (reqTab === 2) store.activeTab = 'settings';
+      else if (reqTab === 3) store.activeTab = 'mobile';
     } catch {}
   }
 
@@ -98,6 +100,8 @@
           <TabHome />
         {:else if store.activeTab === 'plugins'}
           <TabPlugins />
+        {:else if store.activeTab === 'mobile'}
+          <TabMobile />
         {:else if store.activeTab === 'settings'}
           <TabSettings />
         {/if}

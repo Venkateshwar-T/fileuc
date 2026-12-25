@@ -219,6 +219,7 @@ pub fn run_tauri(initial_tab: i32) {
             commands::get_paired_devices,
             commands::start_mobile_download_server,
             commands::stop_mobile_download_server,
+            commands::save_mobile_apk,
             commands::get_mobile_download_state,
             commands::consume_requested_tab,
         ])

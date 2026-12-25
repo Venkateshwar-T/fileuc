@@ -964,11 +964,15 @@ private fun MainDashboardScreen(
                                         } else {
                                             "Scan a FileUC Share or Receive QR code from any PC"
                                         },
+                                        isLoading = loadingSharePortal,
+                                        loadingText = if (showPairingScanner) {
+                                            "Pairing with PC..."
+                                        } else {
+                                            "Connecting to PC portal..."
+                                        },
                                         onQrScanned = { raw ->
                                             val expectPairing = showPairingScanner
-                                            showPairingScanner = false
-                                            showDropzoneScanner = false
-                                            loadingSharePortal = !expectPairing
+                                            loadingSharePortal = true
                                             scope.launch {
                                                 try {
                                                     handleScannedQr(
@@ -995,36 +999,18 @@ private fun MainDashboardScreen(
                                                     )
                                                 } finally {
                                                     loadingSharePortal = false
+                                                    showPairingScanner = false
+                                                    showDropzoneScanner = false
                                                 }
                                             }
                                         },
                                         onCancel = {
+                                            loadingSharePortal = false
                                             showPairingScanner = false
                                             showDropzoneScanner = false
                                         }
                                     )
                                 }
-                            }
-                        }
-                    }
-
-                    if (loadingSharePortal) {
-                        item(key = "loading_portal") {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = FileUCViolet
-                                )
-                                Text(
-                                    "Connecting to PC portal...",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
                             }
                         }
                     }

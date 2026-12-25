@@ -810,6 +810,16 @@ pub fn encode_rgba_frames_to_gif(
     Ok(())
 }
 
+/// Converts a `.docx` file to self-contained, XSS-safe styled HTML on disk so Android
+/// can render crisp offline vector PDFs via hardened offscreen WebView without JNI string limits.
+#[uniffi::export]
+pub fn docx_to_html_file(src_path: String, out_html_path: String) -> Result<(), MobileCoreError> {
+    let src = PathBuf::from(src_path.trim());
+    let dst = PathBuf::from(out_html_path.trim());
+    fileuc_convert::docx_html::docx_to_html_file(&src, &dst)
+        .map_err(|e| MobileCoreError::Conversion { msg: e.to_string() })
+}
+
 #[cfg(test)]
 mod convert_tests {
     use super::*;

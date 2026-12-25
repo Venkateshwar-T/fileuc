@@ -486,7 +486,18 @@ impl SyncServerHandle {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "shared_file".to_string());
-            (p.clone(), name, meta.len(), None)
+            // Snapshot transient clipboard temp files into an offer-owned NamedTempFile
+            // so cleanup_clipboard_temp_files() never deletes an in-flight download!
+            let clip_temp_dir = std::env::temp_dir().join("FileUC");
+            if p.starts_with(&clip_temp_dir) {
+                let mut tmp = NamedTempFile::new().map_err(|e| format!("Temp file error: {e}"))?;
+                let mut src = File::open(p).map_err(|e| format!("Cannot read file: {e}"))?;
+                let copied = std::io::copy(&mut src, &mut tmp).map_err(|e| format!("Temp copy error: {e}"))?;
+                let snap_path = tmp.path().to_path_buf();
+                (snap_path, name, copied, Some(tmp))
+            } else {
+                (p.clone(), name, meta.len(), None)
+            }
         } else {
             let mut tmp = NamedTempFile::new().map_err(|e| format!("Temp file error: {e}"))?;
             {

@@ -399,27 +399,42 @@
     </Card>
   </div>
 
-  <!-- Android Companion Download (Collapsed by Default) -->
+  <!-- Android Companion Download Banner (Non-closable, Expandable/Collapsible) -->
   <div>
-    <Card class="p-0 overflow-hidden">
+    <div
+      class="w-full rounded-xl overflow-hidden border transition-colors"
+      style="border-color: rgba(112, 102, 224, 0.28); background: linear-gradient(135deg, rgba(112, 102, 224, 0.12) 0%, rgba(112, 102, 224, 0.03) 100%);"
+    >
       <button
         type="button"
         onclick={toggleMobileDownload}
-        class="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-dark-control/40 transition-colors cursor-pointer"
+        aria-expanded={mobileDownloadExpanded}
+        class="w-full px-4 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-dark-control/40 transition-colors cursor-pointer"
       >
         <div class="flex items-center gap-3 min-w-0">
-          <div class="p-2 rounded-lg shrink-0 text-accent" style="background-color: rgba(112, 102, 224, 0.12);">
-            <Smartphone size={16} />
+          <div
+            class="w-8 h-8 rounded-lg shrink-0 flex items-center justify-center text-accent"
+            style="background-color: rgba(112, 102, 224, 0.16);"
+          >
+            <Smartphone size={15} />
           </div>
-          <div class="min-w-0">
-            <div class="text-sm font-semibold text-gray-100">Get FileUC for Android</div>
-            <div class="text-xs text-gray-400 mt-0.5 truncate">
-              Install the companion app directly from this PC over Wi-Fi
-            </div>
+          <div class="min-w-0 flex items-center gap-2 flex-wrap">
+            <span class="text-[13px] font-semibold text-gray-100 leading-tight">
+              Get FileUC for Android
+            </span>
+            <span
+              class="text-[10px] font-medium px-1.5 py-0.5 rounded-full text-accent leading-none"
+              style="background-color: rgba(112, 102, 224, 0.15);"
+            >
+              Wi-Fi Installer
+            </span>
+            <span class="hidden sm:inline text-xs text-gray-400 truncate">
+              · Install directly from this PC
+            </span>
           </div>
         </div>
-        <div class="flex items-center gap-1.5 text-xs font-medium text-gray-400 shrink-0">
-          <span>{mobileDownloadExpanded ? 'Hide' : 'Download'}</span>
+        <div class="flex items-center gap-1 text-xs font-medium text-accent shrink-0">
+          <span>{mobileDownloadExpanded ? 'Collapse' : 'Get App'}</span>
           {#if mobileDownloadExpanded}
             <ChevronUp size={15} />
           {:else}
@@ -429,16 +444,19 @@
       </button>
 
       {#if mobileDownloadExpanded}
-        <div class="px-4 pb-4 pt-3 border-t border-dark-border flex items-center gap-5">
+        <div
+          class="px-4 py-3.5 flex items-center gap-5 border-t"
+          style="border-color: rgba(112, 102, 224, 0.18); background-color: var(--color-card);"
+        >
           {#if mobileDownloadError}
-            <div class="w-full py-3 text-xs text-amber-400">
+            <div class="w-full py-2 text-xs text-amber-400">
               {mobileDownloadError}
             </div>
           {:else if mobileDownload?.active && mobileDownload?.qr_svg_path}
-            <div class="p-2.5 bg-white rounded-lg shrink-0">
+            <div class="p-2 bg-white rounded-lg shrink-0 shadow-sm">
               <svg
                 viewBox="0 0 {mobileDownload.qr_size} {mobileDownload.qr_size}"
-                class="w-36 h-36 text-gray-900"
+                class="w-32 h-32 text-gray-900"
                 shape-rendering="crispEdges"
               >
                 <path d={mobileDownload.qr_svg_path} fill="currentColor" />
@@ -447,12 +465,12 @@
             <div class="space-y-1.5 min-w-0 flex-1">
               <div class="text-sm font-semibold text-gray-100">Scan to Install Android App</div>
               <div class="text-xs text-gray-400 leading-relaxed">
-                Make sure your phone is on the same Wi-Fi, then scan this QR code with your phone's camera to open the download page.
+                Keep your phone on the same Wi-Fi, then scan this QR code with your camera to download and install the companion app directly from this PC.
               </div>
             </div>
           {:else}
-            <div class="w-36 h-36 rounded-lg bg-dark-control border border-dark-border flex items-center justify-center text-xs text-gray-400 shrink-0 text-center px-3">
-              Preparing QR code...
+            <div class="w-32 h-32 rounded-lg bg-dark-control/80 border border-dark-border flex items-center justify-center text-xs text-gray-400 shrink-0 text-center px-3">
+              Preparing QR...
             </div>
             <div class="space-y-1.5 min-w-0 flex-1">
               <div class="text-sm font-semibold text-gray-100">Scan to Install Android App</div>
@@ -463,7 +481,7 @@
           {/if}
         </div>
       {/if}
-    </Card>
+    </div>
   </div>
 
   <!-- Features & Capabilities -->

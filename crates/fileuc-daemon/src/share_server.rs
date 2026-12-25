@@ -705,77 +705,71 @@ fn generate_mobile_html(file_name: &str, file_size: u64, token: &str) -> String 
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Download {escaped_name} • FileUC</title>
 <style>
 :root {{
-  --bg: #F5F6F8;
-  --card: #FFFFFF;
-  --text: #111827;
-  --sub: #6B7280;
-  --border: #E5E7EB;
-  --primary: #7066E0;
-  --primary-hover: #5E54D0;
-  --accent-light: rgba(112, 102, 224, 0.12);
-  --success: #10B981;
+  --bg: #0c0c10;
+  --surface: #15151c;
+  --text: #f4f4f7;
+  --sub: #9898a8;
+  --border: rgba(255,255,255,.11);
+  --primary: #7066e0;
+  --primary-hover: #6156d6;
+  --success: #22c55e;
 }}
-@media (prefers-color-scheme: dark) {{
+@media (prefers-color-scheme: light) {{
   :root {{
-    --bg: #0F172A;
-    --card: #1E293B;
-    --text: #F8FAFC;
-    --sub: #94A3B8;
-    --border: #334155;
-    --primary: #7066E0;
-    --primary-hover: #8177EC;
-    --accent-light: rgba(112, 102, 224, 0.20);
-    --success: #10B981;
+    --bg: #fafafa;
+    --surface: #ffffff;
+    --text: #14141b;
+    --sub: #626274;
+    --border: rgba(17,17,24,.12);
+    --primary: #7066e0;
+    --primary-hover: #5d52d4;
+    --success: #16a34a;
   }}
 }}
-* {{ box-sizing: border-box; margin: 0; padding: 0; }}
+* {{ box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }}
 body {{
   background: var(--bg);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: max(28px, env(safe-area-inset-top)) 22px max(32px, env(safe-area-inset-bottom));
+  -webkit-font-smoothing: antialiased;
+}}
+main {{ width: 100%; max-width: 440px; display: flex; flex-direction: column; flex: 1; }}
+.brand {{
   display: flex;
   align-items: center;
-  justify-content: center;
-  min-height: 100vh;
-  padding: 20px;
+  justify-content: space-between;
+  padding-bottom: 22px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 32px;
 }}
-.card {{
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 24px;
-  padding: 32px 24px;
-  width: 100%;
-  max-width: 380px;
-  text-align: center;
-  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.08), 0 8px 10px -6px rgba(0, 0, 0, 0.03);
-}}
-.icon-box {{
-  width: 68px;
-  height: 68px;
-  background: var(--accent-light);
-  border-radius: 20px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin: 0 auto 20px;
-  color: var(--primary);
-}}
-.icon-box svg {{ width: 34px; height: 34px; }}
+.brand-left {{ display: flex; align-items: center; gap: 10px; }}
+.brand-logo {{ width: 30px; height: 30px; flex-shrink: 0; display: block; }}
+.brand-name {{ font-size: 17px; font-weight: 700; letter-spacing: -.02em; }}
+.live-pill {{ display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; color: var(--sub); }}
+.dot {{ width: 7px; height: 7px; border-radius: 50%; background: var(--primary); }}
 h1 {{
-  font-size: 19px;
+  font-size: 26px;
   font-weight: 700;
-  margin-bottom: 6px;
+  letter-spacing: -.03em;
+  line-height: 1.2;
+  margin-bottom: 8px;
   word-break: break-word;
-  line-height: 1.35;
 }}
 .meta {{
   font-size: 14px;
   color: var(--sub);
-  margin-bottom: 28px;
+  padding-bottom: 22px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 24px;
 }}
 .btn {{
   display: flex;
@@ -783,64 +777,63 @@ h1 {{
   justify-content: center;
   gap: 10px;
   width: 100%;
+  min-height: 48px;
   background: var(--primary);
-  color: #FFFFFF;
+  color: #fff;
   text-decoration: none;
-  font-size: 16px;
+  font-size: 14.5px;
   font-weight: 600;
-  padding: 16px;
-  border-radius: 14px;
+  padding: 13px 18px;
+  border-radius: 12px;
   border: none;
   cursor: pointer;
-  transition: transform 0.15s ease, background 0.15s ease;
-  box-shadow: 0 4px 14px rgba(112, 102, 224, 0.30);
+  transition: background-color 0.15s ease;
 }}
-.btn:active {{
-  transform: scale(0.98);
-  background: var(--primary-hover);
-}}
-.btn svg {{ width: 20px; height: 20px; }}
-.footer {{
-  margin-top: 24px;
-  font-size: 12px;
-  color: var(--sub);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-}}
+.btn:hover {{ background: var(--primary-hover); }}
+.btn:active {{ transform: scale(0.99); }}
+.btn svg {{ width: 19px; height: 19px; }}
 .status-pill {{
   display: none;
   margin-top: 16px;
-  padding: 10px;
-  background: rgba(16, 185, 129, 0.12);
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
   color: var(--success);
-  border-radius: 10px;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
+}}
+.footer {{
+  margin-top: auto;
+  padding-top: 32px;
+  font-size: 12px;
+  color: var(--sub);
+  text-align: center;
 }}
 </style>
 </head>
 <body>
-<div class="card">
-  <div class="icon-box">
-    <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-      <path stroke-linecap="round" stroke-linejoin="round" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path>
-    </svg>
-  </div>
+<main>
+  <header class="brand">
+    <div class="brand-left">
+      <svg class="brand-logo" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="11.5" style="fill:#7066e0"/>
+        <path d="M6.14 9.82h5.98V6.36c0-1.14 1.03-.22 1.03-.22l5.75 5.06c.92.8.92 1.6 0 1.6l-5.75 5.06s-1.03.92-1.03-.22v-3.46H6.14c-1.04 0-1.04-1.03-1.04-1.03v-2.3s0-1.03 1.04-1.03Z" style="fill:#ffffff"/>
+      </svg>
+      <span class="brand-name">FileUC</span>
+    </div>
+    <span class="live-pill"><span class="dot"></span><span>Direct Transfer</span></span>
+  </header>
   <h1>{escaped_name}</h1>
-  <div class="meta">{size_str} • Direct Local Transfer</div>
+  <div class="meta">{size_str} · Ready to download</div>
   <a id="dl-btn" href="{download_url}" class="btn" onclick="startDownload()">
     <svg fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
       <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
     </svg>
     Download to Device
   </a>
-  <div id="status-pill" class="status-pill">✓ Download Initiated! Check Notifications</div>
-  <div class="footer">
-    <span>Transferred with FileUC</span>
-  </div>
-</div>
+  <div id="status-pill" class="status-pill">Download started. Check your notifications.</div>
+  <div class="footer">Transferred directly with FileUC</div>
+</main>
 <script>
 function startDownload() {{
   const pill = document.getElementById('status-pill');
@@ -882,80 +875,69 @@ fn generate_text_share_html(title: &str, content: &str, is_link: bool, token: &s
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>{escaped_title} • FileUC</title>
 <style>
 :root {{
-  --bg: #F5F6F8;
-  --card: #FFFFFF;
-  --surface: #F8FAFC;
-  --text: #111827;
-  --sub: #6B7280;
-  --border: #E5E7EB;
-  --primary: #7066E0;
-  --primary-hover: #5E54D0;
-  --accent-light: rgba(112, 102, 224, 0.12);
-  --success: #10B981;
+  --bg: #0c0c10;
+  --surface: #15151c;
+  --text: #f4f4f7;
+  --sub: #9898a8;
+  --border: rgba(255,255,255,.11);
+  --primary: #7066e0;
+  --primary-hover: #6156d6;
+  --success: #22c55e;
 }}
-@media (prefers-color-scheme: dark) {{
+@media (prefers-color-scheme: light) {{
   :root {{
-    --bg: #0F172A;
-    --card: #1E293B;
-    --surface: #0F172A;
-    --text: #F8FAFC;
-    --sub: #94A3B8;
-    --border: #334155;
-    --primary: #7066E0;
-    --primary-hover: #8177EC;
-    --accent-light: rgba(112, 102, 224, 0.20);
-    --success: #10B981;
+    --bg: #fafafa;
+    --surface: #ffffff;
+    --text: #14141b;
+    --sub: #626274;
+    --border: rgba(17,17,24,.12);
+    --primary: #7066e0;
+    --primary-hover: #5d52d4;
+    --success: #16a34a;
   }}
 }}
-* {{ box-sizing: border-box; margin: 0; padding: 0; }}
+* {{ box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }}
 body {{
   background: var(--bg);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: max(28px, env(safe-area-inset-top)) 22px max(32px, env(safe-area-inset-bottom));
+  -webkit-font-smoothing: antialiased;
+}}
+main {{ width: 100%; max-width: 440px; display: flex; flex-direction: column; flex: 1; }}
+.brand {{
   display: flex;
   align-items: center;
-  justify-content: center;
-  min-height: 100vh;
-  padding: 20px;
+  justify-content: space-between;
+  padding-bottom: 22px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 32px;
 }}
-.card {{
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 24px;
-  padding: 28px 22px;
-  width: 100%;
-  max-width: 420px;
-  text-align: center;
-  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.08), 0 8px 10px -6px rgba(0, 0, 0, 0.03);
-}}
-.icon-box {{
-  width: 60px;
-  height: 60px;
-  background: var(--accent-light);
-  border-radius: 18px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin: 0 auto 16px;
-  color: var(--primary);
-}}
-.icon-box svg {{ width: 30px; height: 30px; }}
-h1 {{ font-size: 19px; font-weight: 700; margin-bottom: 4px; }}
-.meta {{ font-size: 13px; color: var(--sub); margin-bottom: 18px; }}
+.brand-left {{ display: flex; align-items: center; gap: 10px; }}
+.brand-logo {{ width: 30px; height: 30px; flex-shrink: 0; display: block; }}
+.brand-name {{ font-size: 17px; font-weight: 700; letter-spacing: -.02em; }}
+.live-pill {{ display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; color: var(--sub); }}
+.dot {{ width: 7px; height: 7px; border-radius: 50%; background: var(--primary); }}
+h1 {{ font-size: 26px; font-weight: 700; letter-spacing: -.03em; line-height: 1.2; margin-bottom: 8px; }}
+.meta {{ font-size: 14px; color: var(--sub); margin-bottom: 20px; }}
 .preview-box {{
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: 12px;
   padding: 14px;
   text-align: left;
   font-size: 14px;
   line-height: 1.5;
   color: var(--text);
-  max-height: 240px;
+  max-height: 260px;
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-word;
@@ -968,50 +950,58 @@ h1 {{ font-size: 19px; font-weight: 700; margin-bottom: 4px; }}
   justify-content: center;
   gap: 8px;
   width: 100%;
+  min-height: 48px;
   background: var(--primary);
-  color: #FFFFFF;
+  color: #fff;
   text-decoration: none;
-  font-size: 15.5px;
+  font-size: 14.5px;
   font-weight: 600;
-  padding: 15px;
-  border-radius: 14px;
+  padding: 13px 18px;
+  border-radius: 12px;
   border: none;
   cursor: pointer;
-  transition: transform 0.15s ease, background 0.15s ease;
-  box-shadow: 0 4px 14px rgba(112, 102, 224, 0.30);
+  transition: background-color 0.15s ease;
 }}
-.btn:active {{ transform: scale(0.98); background: var(--primary-hover); }}
+.btn:hover {{ background: var(--primary-hover); }}
+.btn:active {{ transform: scale(0.99); }}
 .btn.secondary-btn {{
   margin-top: 10px;
   background: transparent;
   color: var(--text);
   border: 1px solid var(--border);
-  box-shadow: none;
 }}
+.btn.secondary-btn:hover {{ background: var(--surface); }}
 .status-pill {{
   display: none;
-  margin-top: 14px;
-  padding: 10px;
-  background: rgba(16, 185, 129, 0.12);
+  margin-top: 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
   color: var(--success);
-  border-radius: 10px;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
 }}
 .footer {{
-  margin-top: 20px;
+  margin-top: auto;
+  padding-top: 32px;
   font-size: 12px;
   color: var(--sub);
+  text-align: center;
 }}
 </style>
 </head>
 <body>
-<div class="card">
-  <div class="icon-box">
-    <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-      <path stroke-linecap="round" stroke-linejoin="round" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path>
-    </svg>
-  </div>
+<main>
+  <header class="brand">
+    <div class="brand-left">
+      <svg class="brand-logo" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="11.5" style="fill:#7066e0"/>
+        <path d="M6.14 9.82h5.98V6.36c0-1.14 1.03-.22 1.03-.22l5.75 5.06c.92.8.92 1.6 0 1.6l-5.75 5.06s-1.03.92-1.03-.22v-3.46H6.14c-1.04 0-1.04-1.03-1.04-1.03v-2.3s0-1.03 1.04-1.03Z" style="fill:#ffffff"/>
+      </svg>
+      <span class="brand-name">FileUC</span>
+    </div>
+    <span class="live-pill"><span class="dot"></span><span>Direct Transfer</span></span>
+  </header>
   <h1>{escaped_title}</h1>
   <div class="meta">{subtitle}</div>
   <div id="text-preview" class="preview-box">{escaped_content}</div>
@@ -1019,9 +1009,9 @@ h1 {{ font-size: 19px; font-weight: 700; margin-bottom: 4px; }}
     {copy_label}
   </button>
   {open_link_html}
-  <div id="status-pill" class="status-pill">✓ Copied to Clipboard!</div>
+  <div id="status-pill" class="status-pill">Copied to clipboard.</div>
   <div class="footer">Shared from PC via FileUC</div>
-</div>
+</main>
 <script>
 async function copyText() {{
   const el = document.getElementById('text-preview');

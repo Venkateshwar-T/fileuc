@@ -14,6 +14,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.fileuc.mobile.fileops.DocxWebViewPdfRenderer
 import com.fileuc.mobile.fileops.FileOpsCatalog
 import com.fileuc.mobile.fileops.MobileMediaAndPdfBridge
 import com.fileuc.mobile.fileops.RecentOpsStore
@@ -26,6 +27,7 @@ import org.json.JSONArray
 import uniffi.fileuc_mobile_core.ConversionProgressCallback
 import uniffi.fileuc_mobile_core.MobileConversionOptions
 import uniffi.fileuc_mobile_core.MobileCoreException
+import uniffi.fileuc_mobile_core.docxToHtmlFile
 import uniffi.fileuc_mobile_core.runMobileConversion
 import java.io.File
 import java.util.UUID
@@ -223,6 +225,51 @@ class ConversionWorker(
                     }
                     isMultiDir = outputFiles.size > 1
                     if (isMultiDir) folderName = "audio_m4a"
+                }
+                "doc_to_pdf" -> {
+                    val total = stagedInputs.size.coerceAtLeast(1)
+                    stagedInputs.forEachIndexed { idx, file ->
+                        if (isStopped) throw InterruptedException("Cancelled")
+                        reportProgress(10 + (idx * 80) / total, "Converting ${file.name}")
+                        val dstPdf = File(rawOutDir, "${file.nameWithoutExtension}.pdf")
+                        val usedWebView = if (file.extension.equals("docx", ignoreCase = true)) {
+                            val htmlTmp = File(workRoot, "docx_${idx}.html")
+                            val htmlOk = runCatching {
+                                docxToHtmlFile(file.absolutePath, htmlTmp.absolutePath)
+                                true
+                            }.getOrDefault(false)
+                            if (htmlOk && htmlTmp.exists()) {
+                                DocxWebViewPdfRenderer.renderHtmlFileToPdf(
+                                    context = applicationContext,
+                                    htmlFile = htmlTmp,
+                                    outputPdf = dstPdf
+                                )
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                        if (usedWebView && dstPdf.exists() && dstPdf.length() > 0L) {
+                            outputFiles.add(dstPdf)
+                        } else {
+                            // Seamless fallback for legacy `.doc` or stripped WebView ROMs
+                            val res = runMobileConversion(
+                                actionId = "doc_to_pdf",
+                                inputPaths = listOf(file.absolutePath),
+                                outputDir = rawOutDir.absolutePath,
+                                options = MobileConversionOptions(null, null, null, null, null),
+                                callback = object : ConversionProgressCallback {
+                                    override fun onProgress(percent: UByte, currentItem: String) {}
+                                    override fun isCancelled(): Boolean = isStopped
+                                }
+                            )
+                            res.outputPaths.map { File(it) }.filter { it.exists() }.let(outputFiles::addAll)
+                        }
+                        reportProgress(10 + (((idx + 1) * 80) / total), file.name)
+                    }
+                    isMultiDir = outputFiles.size > 1
+                    if (isMultiDir) folderName = "converted_pdfs"
                 }
                 "to_wav" -> {
                     val total = stagedInputs.size.coerceAtLeast(1)

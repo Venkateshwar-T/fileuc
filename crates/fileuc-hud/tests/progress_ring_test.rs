@@ -52,16 +52,16 @@ fn test_no_artificial_progress_creep() {
 }
 
 #[test]
-fn test_startup_crawl_capped_at_05() {
+fn test_opaque_adaptive_progress_capped_at_90() {
     let mut t = ProgressTracker::new();
-    // No target progress reported yet (0.0)
+    // No target progress reported yet (0.0): adaptive curve should glide smoothly past 40%
+    // and never exceed 90% until real completion arrives.
     for _ in 0..3600 {
         t.tick(1.0 / 60.0);
     }
-    // Startup crawl must be capped at 0.05 max
     assert!(
-        t.shown_progress() <= 0.0501,
-        "startup crawl without progress was {} but must be capped at 0.05",
+        t.shown_progress() >= 0.65 && t.shown_progress() <= 0.9001,
+        "adaptive progress without real updates was {} (expected 0.65..=0.90)",
         t.shown_progress()
     );
 }

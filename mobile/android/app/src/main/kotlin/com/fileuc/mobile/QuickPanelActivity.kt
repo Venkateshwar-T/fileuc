@@ -460,17 +460,6 @@ private fun QuickPanelSheetContent(onDismiss: () -> Unit) {
                 }
             }
 
-            if (loadingQrInfo) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = FileUCViolet)
-                    Text("Connecting to PC portal...", style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-
             statusBanner?.let { (isError, msg) ->
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -504,6 +493,8 @@ private fun QuickPanelSheetContent(onDismiss: () -> Unit) {
                     QrScannerPanel(
                         instruction = "Point camera at a FileUC Share or Receive QR on PC",
                         cancelLabel = "Back",
+                        isLoading = loadingQrInfo,
+                        loadingText = "Connecting to PC portal...",
                         onQrScanned = { raw ->
                             val trimmed = raw.trim()
                             if (isAppDownloadQr(trimmed)) {

@@ -406,15 +406,19 @@ private fun ShareBottomSheetContent(
             }
 
             if (scanningQr) {
+                var loadingQr by remember { mutableStateOf(false) }
                 QrScannerPanel(
                     instruction = "Scan 'Receive from Phone' QR on target PC",
+                    isLoading = loadingQr,
+                    loadingText = "Connecting to PC portal...",
                     onQrScanned = { raw ->
-                        scanningQr = false
                         val trimmed = raw.trim()
                         if (isAppDownloadQr(trimmed)) {
+                            scanningQr = false
                             statusError = "That's the FileUC Mobile download QR, not a Send/Receive QR."
                             return@QrScannerPanel
                         }
+                        loadingQr = true
                         scope.launch {
                             try {
                                 when (val parsed = withContext(Dispatchers.IO) { parseScannedQr(trimmed) }) {
@@ -422,6 +426,8 @@ private fun ShareBottomSheetContent(
                                         if (!parsed.isInternet &&
                                             (lanState.status == LanStatus.CELLULAR_ONLY || lanState.status == LanStatus.OFFLINE)
                                         ) {
+                                            loadingQr = false
+                                            scanningQr = false
                                             statusError = LanReachability.diagnoseNetworkError(
                                                 pcName = "QR Receiver",
                                                 rawError = "",
@@ -453,16 +459,24 @@ private fun ShareBottomSheetContent(
                                             }
                                             Toast.makeText(context, "Sent text to PC!", Toast.LENGTH_SHORT).show()
                                         }
+                                        loadingQr = false
+                                        scanningQr = false
                                         onDone()
                                     }
                                     is ScannedQrAction.PairPc -> {
+                                        loadingQr = false
+                                        scanningQr = false
                                         statusError = "That's a Pairing QR code. Open FileUC and tap '+ Pair PC' to pair a computer."
                                     }
                                     is ScannedQrAction.SharePortal -> {
+                                        loadingQr = false
+                                        scanningQr = false
                                         statusError = "That's a PC Share QR code. Use Quick Panel (notification/tile) QR icon to download or copy it."
                                     }
                                 }
                             } catch (e: Exception) {
+                                loadingQr = false
+                                scanningQr = false
                                 val isInet = trimmed.startsWith("https://", ignoreCase = true)
                                 statusError = friendlyMobileError(
                                     e,

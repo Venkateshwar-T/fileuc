@@ -1,11 +1,12 @@
 <script lang="ts">
-  import { Home, Blocks, Sliders, RefreshCw, Check } from 'lucide-svelte';
+  import { Home, Blocks, Smartphone, Sliders, RefreshCw, Check } from 'lucide-svelte';
   import { store, type Tab } from '../stores/settings.svelte';
   import Switch from './Switch.svelte';
 
   const navItems: { id: Tab; label: string; icon: typeof Home }[] = [
     { id: 'home', label: 'Home', icon: Home },
     { id: 'plugins', label: 'Plugins', icon: Blocks },
+    { id: 'mobile', label: 'Mobile App', icon: Smartphone },
     { id: 'settings', label: 'Settings', icon: Sliders },
   ];
 </script>

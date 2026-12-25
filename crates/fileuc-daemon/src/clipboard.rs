@@ -226,7 +226,15 @@ pub fn set_clipboard_text(text: &str) -> bool {
         use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
         use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 
-        if OpenClipboard(None).is_err() {
+        let mut opened = false;
+        for _ in 0..4 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if !opened {
             return false;
         }
         let _ = EmptyClipboard();

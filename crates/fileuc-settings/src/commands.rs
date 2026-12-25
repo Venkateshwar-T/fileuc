@@ -320,6 +320,91 @@ pub fn stop_mobile_download_server() -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn save_mobile_apk() -> Result<Option<String>, String> {
+    let version = env!("CARGO_PKG_VERSION");
+    let default_name = format!("FileUC-Mobile-v{version}.apk");
+    let selected = std::thread::spawn(move || -> Result<Option<String>, String> {
+        #[cfg(not(windows))]
+        {
+            let _ = default_name;
+            Ok(None)
+        }
+        #[cfg(windows)]
+        unsafe {
+            use windows::core::{w, HSTRING};
+            use windows::Win32::System::Com::{
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+                COINIT_APARTMENTTHREADED,
+            };
+            use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+            use windows::Win32::UI::Shell::{
+                FileSaveDialog, IFileSaveDialog, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+                FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH,
+            };
+
+            let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let did_init = hr_init.is_ok();
+
+            let result = (|| -> Result<Option<String>, String> {
+                let dialog: IFileSaveDialog =
+                    CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)
+                        .map_err(|e| format!("Failed to open save dialog: {e}"))?;
+
+                let mut opts = dialog.GetOptions().unwrap_or_default();
+                opts |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_OVERWRITEPROMPT;
+                let _ = dialog.SetOptions(opts);
+                let _ = dialog.SetTitle(w!("Save FileUC Android App"));
+
+                let filters = [COMDLG_FILTERSPEC {
+                    pszName: w!("Android Package (*.apk)"),
+                    pszSpec: w!("*.apk"),
+                }];
+                let _ = dialog.SetFileTypes(&filters);
+                let _ = dialog.SetDefaultExtension(w!("apk"));
+                let fname = HSTRING::from(default_name);
+                let _ = dialog.SetFileName(&fname);
+
+                match dialog.Show(None) {
+                    Ok(()) => {
+                        let item = dialog
+                            .GetResult()
+                            .map_err(|e| format!("Failed to read selected path: {e}"))?;
+                        let pwstr = item
+                            .GetDisplayName(SIGDN_FILESYSPATH)
+                            .map_err(|e| format!("Failed to read save path: {e}"))?;
+                        let mut path_str = pwstr.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pwstr.as_ptr() as *const _));
+                        if path_str.is_empty() {
+                            return Ok(None);
+                        }
+                        if !path_str.to_ascii_lowercase().ends_with(".apk") {
+                            path_str.push_str(".apk");
+                        }
+                        Ok(Some(path_str))
+                    }
+                    Err(_) => Ok(None),
+                }
+            })();
+
+            if did_init {
+                CoUninitialize();
+            }
+
+            result
+        }
+    })
+    .join()
+    .map_err(|_| "Save dialog thread panicked".to_string())??;
+
+    let Some(dest_path) = selected else {
+        return Ok(None);
+    };
+
+    try_notify_daemon(IpcMessage::SaveMobileApk(dest_path.clone()))?;
+    Ok(Some(dest_path))
+}
+
+#[tauri::command]
 pub fn get_mobile_download_state() -> Result<MobileDownloadUiState, String> {
     let path = local_state_dir().join("mobile_download_state.json");
     if let Ok(raw) = std::fs::read_to_string(&path) {

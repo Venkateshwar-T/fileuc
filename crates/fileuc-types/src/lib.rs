@@ -322,6 +322,7 @@ pub enum IpcMessage {
     StopMobilePairing,
     StartMobileDownloadServer,
     StopMobileDownloadServer,
+    SaveMobileApk(String),
     UnpairMobileDevice(String),
     RenameMobileDevice(String, String),
     Quit,

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
-export type Tab = 'home' | 'plugins' | 'settings';
+export type Tab = 'home' | 'plugins' | 'mobile' | 'settings';
 export type ThemeChoice = 'Dark' | 'Light' | 'System';
 export type ModifierChoice = 'Ctrl' | 'Alt' | 'Shift';
 
@@ -179,6 +179,10 @@ export function createSettingsStore() {
     } catch {
       // Ignore shutdown IPC failures
     }
+  }
+
+  async function saveMobileApk(): Promise<string | null> {
+    return await invoke<string | null>('save_mobile_apk');
   }
 
   async function getMobileDownloadState(): Promise<MobileDownloadUiState | null> {
@@ -567,6 +571,7 @@ export function createSettingsStore() {
     refreshPairedDevices,
     startMobileDownloadServer,
     stopMobileDownloadServer,
+    saveMobileApk,
     getMobileDownloadState,
   };
 }

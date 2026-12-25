@@ -43,7 +43,9 @@ fun QrScannerPanel(
     onQrScanned: (String) -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
-    cancelLabel: String = "Close"
+    cancelLabel: String = "Close",
+    isLoading: Boolean = false,
+    loadingText: String = "Connecting to PC portal..."
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -87,6 +89,12 @@ fun QrScannerPanel(
         }
 
         val handled = remember { AtomicBoolean(false) }
+        val isLoadingRef = rememberUpdatedState(isLoading)
+        LaunchedEffect(isLoading) {
+            if (!isLoading) {
+                handled.set(false)
+            }
+        }
         val disposed = remember { AtomicBoolean(false) }
         val executor = remember { Executors.newSingleThreadExecutor() }
         val qrReader = remember { QRCodeReader() }
@@ -160,7 +168,7 @@ fun QrScannerPanel(
                             .build()
                         analysis.setAnalyzer(executor) { imageProxy ->
                             try {
-                                if (disposed.get() || handled.get()) return@setAnalyzer
+                                if (disposed.get() || handled.get() || isLoadingRef.value) return@setAnalyzer
                                 val tryInverted = (frameCount++ and 1) == 1
                                 val decoded = decodeQrFromImage(imageProxy, qrReader, decodeHints, frameBuffers, tryInverted)
                                 if (!decoded.isNullOrBlank() && handled.compareAndSet(false, true)) {
@@ -189,7 +197,7 @@ fun QrScannerPanel(
                 }
             )
 
-            if (!isStreaming) {
+            if (!isStreaming && !isLoading) {
                 Column(
                     modifier = Modifier.align(Alignment.Center),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -208,12 +216,38 @@ fun QrScannerPanel(
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .size(180.dp)
-                    .align(Alignment.Center)
-                    .border(2.dp, FileUCViolet, RoundedCornerShape(16.dp))
-            )
+            if (isLoading) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.62f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(horizontal = 24.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(30.dp),
+                            strokeWidth = 3.dp,
+                            color = Color.White
+                        )
+                        Text(
+                            text = loadingText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White
+                        )
+                    }
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(180.dp)
+                        .align(Alignment.Center)
+                        .border(2.dp, FileUCViolet, RoundedCornerShape(16.dp))
+                )
+            }
         }
 
         Spacer(Modifier.height(10.dp))

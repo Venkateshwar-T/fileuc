@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod data;
 pub mod doc;
+pub mod docx_html;
 pub mod excel;
 pub mod heic;
 pub mod image;
